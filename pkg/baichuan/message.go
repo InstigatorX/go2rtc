@@ -142,7 +142,7 @@ func (c *Client) readMessage() (*Message, error) {
 			} else if v, ok := parseEncryptLen(prePayloadXML); ok {
 				encryptLen = v
 			}
-			if encryptLen > 0 && hasAESKey && encryptLen <= len(payloadEncrypted) {
+			if encryptLen > 0 && mode == EncryptionAES && hasAESKey && encryptLen <= len(payloadEncrypted) {
 				decryptedPrefix := aesCFB(payloadEncrypted[:encryptLen], aesKey, false)
 				payload = append(append([]byte(nil), decryptedPrefix...), payloadEncrypted[encryptLen:]...)
 			}

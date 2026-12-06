@@ -14,9 +14,14 @@ const (
 	// udpAckNone is the packet id of an ack sent before anything arrived.
 	udpAckNone = 0xFFFFFFFF
 	// udpRecvWindow is how far ahead of the next expected packet a data
-	// packet may be and still be kept. It also bounds the ack bitmap, which
-	// has to fit into one datagram.
-	udpRecvWindow = 1024
+	// packet may be and still be kept. A lost packet takes the camera up to a
+	// second to resend, and a high bitrate stream sends several hundred
+	// packets in that time, all of which have to wait here.
+	udpRecvWindow = 4096
+	// udpAckBitmap is how many packets past the gap one ack can name, so the
+	// ack fits into a single datagram. Packets held beyond it are named once
+	// the gap moves on.
+	udpAckBitmap = 1024
 	// udpSendWindow is how many unacknowledged packets may pile up before
 	// the camera is considered gone.
 	udpSendWindow = 1024
@@ -109,7 +114,11 @@ func marshalUDPPacket(packet udpPacket) ([]byte, error) {
 		binary.LittleEndian.PutUint32(buf[0:4], udpMagicAck)
 		binary.LittleEndian.PutUint32(buf[4:8], uint32(pkt.ConnectionID)) //#nosec G115
 		binary.LittleEndian.PutUint32(buf[8:12], 0)
-		binary.LittleEndian.PutUint32(buf[12:16], 0)
+		// group id: 0, except that "nothing received yet" sets it like
+		// the packet id
+		if pkt.PacketID == udpAckNone {
+			binary.LittleEndian.PutUint32(buf[12:16], udpAckNone)
+		}
 		binary.LittleEndian.PutUint32(buf[16:20], pkt.PacketID)
 		binary.LittleEndian.PutUint32(buf[20:24], 0)
 		binary.LittleEndian.PutUint32(buf[24:28], uint32(len(pkt.Payload))) //#nosec G115
@@ -143,7 +152,7 @@ func parseUDPPacket(buf []byte) (udpPacket, error) {
 		payloadLen := binary.LittleEndian.Uint32(buf[4:8])
 		tid := binary.LittleEndian.Uint32(buf[12:16])
 		checksum := binary.LittleEndian.Uint32(buf[16:20])
-		if len(buf) < 20+int(payloadLen) {
+		if uint64(len(buf)) < 20+uint64(payloadLen) {
 			return nil, fmt.Errorf("short udp discovery payload")
 		}
 		payload := append([]byte(nil), buf[20:20+payloadLen]...)
@@ -160,7 +169,7 @@ func parseUDPPacket(buf []byte) (udpPacket, error) {
 			return nil, fmt.Errorf("short udp ack packet")
 		}
 		payloadLen := binary.LittleEndian.Uint32(buf[24:28])
-		if len(buf) < 28+int(payloadLen) {
+		if uint64(len(buf)) < 28+uint64(payloadLen) {
 			return nil, fmt.Errorf("short udp ack payload")
 		}
 		return udpAckPacket{
@@ -174,7 +183,7 @@ func parseUDPPacket(buf []byte) (udpPacket, error) {
 			return nil, fmt.Errorf("short udp data packet")
 		}
 		payloadLen := binary.LittleEndian.Uint32(buf[16:20])
-		if len(buf) < 20+int(payloadLen) {
+		if uint64(len(buf)) < 20+uint64(payloadLen) {
 			return nil, fmt.Errorf("short udp data payload")
 		}
 		return udpDataPacket{
@@ -232,8 +241,8 @@ func contiguousPayloads(store map[uint32][]byte, consumed *uint32, hasConsumed *
 
 // ackWindow describes what has arrived: the id of the last packet delivered in
 // order (udpAckNone before the first one) and one byte for each packet after
-// it, 1 when that packet is already held. Packets behind the window are stale
-// retransmits and are removed from the store.
+// it, 1 when that packet is already held, for at most udpAckBitmap packets.
+// Packets outside the receive window are removed from the store.
 func ackWindow(store map[uint32][]byte, consumed uint32, hasConsumed bool) (uint32, []byte) {
 	next := uint32(0)
 	if hasConsumed {
@@ -248,7 +257,7 @@ func ackWindow(store map[uint32][]byte, consumed uint32, hasConsumed bool) (uint
 			delete(store, id)
 			continue
 		}
-		if d+1 > span {
+		if d < udpAckBitmap && d+1 > span {
 			span = d + 1
 		}
 	}
@@ -258,7 +267,9 @@ func ackWindow(store map[uint32][]byte, consumed uint32, hasConsumed bool) (uint
 
 	payload := make([]byte, span)
 	for id := range store {
-		payload[id-next] = 1
+		if d := id - next; d < span {
+			payload[d] = 1
+		}
 	}
 	return next - 1, payload
 }

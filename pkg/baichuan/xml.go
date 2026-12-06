@@ -87,8 +87,24 @@ func marshalCameraXML(v any) ([]byte, error) {
 		return nil, err
 	}
 
-	body = bytes.ReplaceAll(body, []byte("><"), []byte(">\n<"))
-	return append(append([]byte(cameraXMLHeader), body...), '\n'), nil
+	out := make([]byte, 0, len(cameraXMLHeader)+len(body)+64)
+	out = append(out, cameraXMLHeader...)
+	tag := 0 // where the tag being copied starts
+	for i, b := range body {
+		out = append(out, b)
+		switch {
+		case b == '<':
+			tag = i
+		case b == '>' && bytes.HasPrefix(body[i+1:], []byte("<")):
+			// an empty element stays on its line: a break between its tags
+			// would become its value
+			empty := body[tag+1] != '/' && bytes.HasPrefix(body[i+1:], []byte("</"))
+			if !empty {
+				out = append(out, '\n')
+			}
+		}
+	}
+	return append(out, '\n'), nil
 }
 
 func buildLoginXML(userHash string, passwordHash string) ([]byte, error) {

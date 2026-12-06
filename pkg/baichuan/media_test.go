@@ -328,3 +328,43 @@ func TestMediaParserChannelDigitAndInfoLength(t *testing.T) {
 		t.Fatalf("adpcm = %+v", packets[1])
 	}
 }
+
+// A few bytes of filler are too short to tell from padding. The next packet
+// must survive them even when its message is not flagged as a packet start.
+func TestMediaParserShortFillerBeforeUnflaggedPacket(t *testing.T) {
+	nal := []byte{0, 0, 0, 1, 0x41, 1, 2, 3}
+	first := append(testVideoPacket(false, nil, nal), 0xDE, 0xAD, 0xBE, 0xEF, 0xDE)
+
+	var parser MediaParser
+	if packets, err := parser.AppendMessage(first, false); err != nil || len(packets) != 1 {
+		t.Fatalf("first message = (%d packets, %v), want (1, nil)", len(packets), err)
+	}
+	packets, err := parser.AppendMessage(testVideoPacket(false, nil, nal), false)
+	if err != nil || len(packets) != 1 {
+		t.Fatalf("packet after short filler = (%d packets, %v), want (1, nil)", len(packets), err)
+	}
+}
+
+// When messages were lost, the rest of a packet whose start is missing must
+// not complete the packet that was being read before the loss.
+func TestMediaParserGap(t *testing.T) {
+	keyframe := testVideoPacket(true, make([]byte, 8), bytes.Repeat([]byte{0x65}, 300))
+	lostStart := testVideoPacket(false, nil, bytes.Repeat([]byte{0x41}, 300))
+	next := testVideoPacket(false, nil, []byte{0, 0, 0, 1, 0x41, 9, 9, 9})
+
+	var parser MediaParser
+	if packets, err := parser.AppendMessage(keyframe[:100], true); err != nil || len(packets) != 0 {
+		t.Fatalf("first message = (%d packets, %v), want (0, nil)", len(packets), err)
+	}
+
+	// the rest of the keyframe and the start of the next packet are lost
+	parser.Gap()
+	if packets, err := parser.AppendMessage(lostStart[100:], false); err != nil || len(packets) != 0 {
+		t.Fatalf("continuation after a gap = (%d packets, %v), want (0, nil)", len(packets), err)
+	}
+
+	packets, err := parser.AppendMessage(next, true)
+	if err != nil || len(packets) != 1 || !bytes.Equal(packets[0].Data, next[24:]) {
+		t.Fatalf("packet after the gap = (%+v, %v), want the intact P frame", packets, err)
+	}
+}

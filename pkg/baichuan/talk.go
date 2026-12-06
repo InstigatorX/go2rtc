@@ -72,8 +72,8 @@ type talkConfigBody struct {
 type talkExtension struct {
 	XMLName    xml.Name `xml:"Extension"`
 	Version    string   `xml:"version,attr"`
-	ChannelID  uint8    `xml:"channelId"`
 	BinaryData *int     `xml:"binaryData,omitempty"`
+	ChannelID  uint8    `xml:"channelId"`
 }
 
 // TalkSession streams ADPCM blocks to a camera speaker.

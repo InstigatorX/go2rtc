@@ -20,6 +20,10 @@ import (
 
 var Log = zerolog.Nop()
 
+// audioSeen remembers the sources that have sent audio, so that a reconnect
+// waits longer for it before it sets the stream up without.
+var audioSeen sync.Map
+
 const (
 	// talkRetryDelay is the pause after a talk setup that failed in passing,
 	// talkUnsupportedDelay after the camera said it will not do talkback.
@@ -43,11 +47,12 @@ type Client struct {
 	receivers []*core.Receiver
 	sender    *core.Sender
 
-	// mu guards reader and done, which Start and Close touch from
-	// different goroutines
+	// mu guards receivers, reader, done and wake, which Start, GetTrack
+	// and Close touch from different goroutines
 	mu        sync.Mutex
 	reader    *baichuan.MediaReader
 	done      chan struct{}
+	wake      chan struct{}
 	closeOnce sync.Once
 
 	talkSession *baichuan.TalkSession
@@ -57,11 +62,17 @@ type Client struct {
 	recv int
 	send int
 
-	// probeBuf holds what Probe read from the keyframe on, for Start to replay
-	probeBuf      []baichuan.MediaPacket
-	probeBufBytes int
+	// probeBuf holds what Probe read from the keyframe on, for Start to
+	// replay; probeBufAt is when that keyframe arrived
+	probeBuf       []baichuan.MediaPacket
+	probeBufBytes  int
+	probeBufFrames int
+	probeBufAt     time.Time
 	// rawAAC is set when the camera sends AAC frames without ADTS headers
 	rawAAC bool
+	// noAudioMedia is set when Probe found no audio although it was wanted
+	noAudioMedia    bool
+	lateAudioLogged bool
 
 	videoTimestamps timestampUnwrapper
 	videoRTP        rtpTimestampGuard
@@ -87,30 +98,49 @@ type Client struct {
 }
 
 func Dial(rawURL string) (*Client, error) {
-	u, err := url.Parse(rawURL)
+	c, cfg, err := parseSource(rawURL)
 	if err != nil {
 		return nil, err
 	}
 
-	c := &Client{url: u}
-	c.videoEnabled = true
-	c.audioEnabled = true
-	c.backchannelEnabled = true
+	ctx, cancel := context.WithTimeout(context.Background(), core.ConnDialTimeout)
+	defer cancel()
 
-	if u.Query().Get("video") == "false" {
-		c.videoEnabled = false
-	}
-	if u.Query().Get("audio") == "false" {
-		c.audioEnabled = false
-	}
-	if bc := u.Query().Get("backchannel"); bc == "0" || bc == "false" {
-		c.backchannelEnabled = false
+	bc, err := baichuan.Dial(ctx, cfg)
+	if err != nil {
+		return nil, err
 	}
 
-	// parsing url
+	if err := bc.Login(ctx); err != nil {
+		bc.Close()
+		return nil, err
+	}
+
+	c.bc = bc
+
+	return c, nil
+}
+
+// parseSource reads what a source URL says, without connecting.
+func parseSource(rawURL string) (*Client, baichuan.Config, error) {
 	cfg := baichuan.Config{
 		Timeout: core.ConnDialTimeout,
 	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, cfg, err
+	}
+
+	c := &Client{url: u}
+
+	off := func(name string) bool {
+		v := u.Query().Get(name)
+		return v == "0" || v == "false"
+	}
+	c.videoEnabled = !off("video")
+	c.audioEnabled = !off("audio")
+	c.backchannelEnabled = !off("backchannel")
 
 	if u.User != nil {
 		cfg.Username = u.User.Username()
@@ -119,13 +149,13 @@ func Dial(rawURL string) (*Client, error) {
 
 	host := u.Hostname()
 	if host == "" {
-		return nil, errors.New("reolink: host or UID is missing")
+		return nil, cfg, errors.New("reolink: host or UID is missing")
 	}
 
 	if portStr := u.Port(); portStr != "" {
 		p, err := strconv.Atoi(portStr)
 		if err != nil || p < 1 || p > 65535 {
-			return nil, fmt.Errorf("reolink: invalid port %q", portStr)
+			return nil, cfg, fmt.Errorf("reolink: invalid port %q", portStr)
 		}
 		cfg.Port = p
 		cfg.Host = host // a UID is never followed by a port
@@ -149,31 +179,15 @@ func Dial(rawURL string) (*Client, error) {
 	}
 
 	// channel
-	c.channel = 0
 	if chStr := u.Query().Get("channel"); chStr != "" {
 		ch, err := strconv.ParseUint(chStr, 10, 8)
 		if err != nil {
-			return nil, fmt.Errorf("reolink: invalid channel %q", chStr)
+			return nil, cfg, fmt.Errorf("reolink: invalid channel %q", chStr)
 		}
 		c.channel = uint8(ch)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), core.ConnDialTimeout)
-	defer cancel()
-
-	bc, err := baichuan.Dial(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := bc.Login(ctx); err != nil {
-		bc.Close()
-		return nil, err
-	}
-
-	c.bc = bc
-
-	return c, nil
+	return c, cfg, nil
 }
 
 // isUID tells a camera UID from a host name. A UID is 16 letters and digits
@@ -204,6 +218,32 @@ func (c *Client) doneCh() chan struct{} {
 		c.done = make(chan struct{})
 	}
 	return c.done
+}
+
+// wakeCh receives when a track is added, for a Start that is waiting because
+// there were none.
+func (c *Client) wakeCh() chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.wake == nil {
+		c.wake = make(chan struct{}, 1)
+	}
+	return c.wake
+}
+
+// tracks returns the receivers. The slice is never changed once handed out.
+func (c *Client) tracks() []*core.Receiver {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.receivers
+}
+
+// audioKey names this source in audioSeen.
+func (c *Client) audioKey() string {
+	if c.url == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s/%d", c.url.Host, c.stream, c.channel)
 }
 
 func (c *Client) setReader(reader *baichuan.MediaReader) {
@@ -261,6 +301,10 @@ func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Rece
 				return
 			}
 			defer c.talkMu.Unlock()
+
+			if c.closed {
+				return
+			}
 
 			if c.talkSession == nil {
 				if !c.talkSetup && !time.Now().Before(c.talkRetryAt) {

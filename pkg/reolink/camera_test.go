@@ -60,15 +60,20 @@ type fakeRequest struct {
 }
 
 type fakeCamera struct {
-	t  *testing.T
 	ln net.Listener
 
 	// negotiated is the low byte of the nonce reply: 0x01 XOR only, 0x12 AES
 	negotiated byte
 	// talkStatus answers TalkAbility; 200 also sends the ability document
 	talkStatus uint16
+	// talkAbility replaces the ability document sent with status 200
+	talkAbility string
 	// keepAlive makes the camera ask message 234 once after login
 	keepAlive bool
+	// audio makes the preview carry AAC: "adts" with headers, "raw" without.
+	// audioDelay is how long after the first frame the audio starts.
+	audio      string
+	audioDelay time.Duration
 
 	mu       sync.Mutex
 	requests []fakeRequest
@@ -83,7 +88,7 @@ func newFakeCamera(t *testing.T) *fakeCamera {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeCamera{t: t, ln: ln, negotiated: 0x12, talkStatus: 400}
+	f := &fakeCamera{ln: ln, negotiated: 0x12, talkStatus: 400, talkAbility: fakeTalkAbility}
 	t.Cleanup(f.close)
 
 	go func() {
@@ -170,7 +175,32 @@ func (f *fakeCamera) write(conn net.Conn, msgID uint32, msgNum uint16, code uint
 	return err
 }
 
-func fakeVideoFrame(iframe bool, micros uint32) []byte {
+// fakeAACFrame is the audio payload the fake camera sends, without header.
+var fakeAACFrame = []byte{0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c, 0x00, 0x11, 0x22, 0x33}
+
+func fakeAudioPacket(mode string) []byte {
+	payload := fakeAACFrame
+	if mode == "adts" {
+		// AAC-LC, 16 kHz, mono
+		n := 7 + len(fakeAACFrame)
+		header := []byte{0xFF, 0xF1, 0x60, 0x40 | byte(n>>11), byte(n >> 3), byte(n<<5) | 0x1F, 0xFC}
+		payload = append(header, fakeAACFrame...)
+	}
+
+	b := make([]byte, 8)
+	binary.LittleEndian.PutUint32(b[0:], 0x62773530) // "05wb"
+	binary.LittleEndian.PutUint16(b[4:], uint16(len(payload)))
+	binary.LittleEndian.PutUint16(b[6:], uint16(len(payload)))
+	b = append(b, payload...)
+	for len(b)%8 != 0 {
+		b = append(b, 0)
+	}
+	return b
+}
+
+// fakeVideoFrame builds frame number n of a preview. The number is written
+// behind the slice header, where frameNumber finds it again.
+func fakeVideoFrame(iframe bool, micros uint32, n int) []byte {
 	var nal []byte
 	magic := uint32(0x63643130) // "01dc"
 	if iframe {
@@ -181,6 +211,8 @@ func fakeVideoFrame(iframe bool, micros uint32) []byte {
 	} else {
 		nal = append(nal, 0, 0, 0, 1, 0x41)
 	}
+	// 7 bits to a byte with the top bit set, so no start code can appear
+	nal = append(nal, 0x80|byte(n>>21), 0x80|byte(n>>14), 0x80|byte(n>>7), 0x80|byte(n))
 	nal = append(nal, bytes.Repeat([]byte{0xAB}, 500)...)
 
 	b := make([]byte, 24)
@@ -195,11 +227,37 @@ func fakeVideoFrame(iframe bool, micros uint32) []byte {
 	return b
 }
 
+// frameNumber reads what fakeVideoFrame wrote from the AVCC payload of a
+// video packet, and whether the packet is a keyframe.
+func frameNumber(avcc []byte) (n int, keyframe bool, ok bool) {
+	for len(avcc) > 4 {
+		size := int(binary.BigEndian.Uint32(avcc))
+		if size == 0 || size > len(avcc)-4 {
+			return 0, false, false
+		}
+		nal := avcc[4 : 4+size]
+		if t := nal[0] & 0x1F; (t == 5 || t == 1) && len(nal) >= 5 {
+			return decodeFrameNumber(nal[1:5]), t == 5, true
+		}
+		avcc = avcc[4+size:]
+	}
+	return 0, false, false
+}
+
+func decodeFrameNumber(b []byte) int {
+	return int(b[0]&0x7F)<<21 | int(b[1]&0x7F)<<14 | int(b[2]&0x7F)<<7 | int(b[3]&0x7F)
+}
+
 func (f *fakeCamera) serve(conn net.Conn) {
 	defer conn.Close()
 
-	stop := make(chan struct{})
-	defer close(stop)
+	// closed to end the running preview
+	var stop chan struct{}
+	defer func() {
+		if stop != nil {
+			close(stop)
+		}
+	}()
 
 	for {
 		hdr := make([]byte, 20)
@@ -247,7 +305,11 @@ func (f *fakeCamera) serve(conn net.Conn) {
 		case req.msgID == 3: // preview
 			ext := f.seal([]byte(`<?xml version="1.0" encoding="UTF-8" ?><Extension version="1.1"><binaryData>1</binaryData></Extension>`))
 			_ = f.write(conn, 3, req.msgNum, 200, 0, ext, nil)
-			go func() {
+			if stop != nil {
+				close(stop)
+			}
+			stop = make(chan struct{})
+			go func(stop chan struct{}) {
 				tick := time.NewTicker(20 * time.Millisecond)
 				defer tick.Stop()
 				start := time.Now()
@@ -257,17 +319,31 @@ func (f *fakeCamera) serve(conn net.Conn) {
 						return
 					case <-tick.C:
 					}
-					frame := fakeVideoFrame(n%25 == 0, uint32(time.Since(start).Microseconds()))
+					frame := fakeVideoFrame(n%25 == 0, uint32(time.Since(start).Microseconds()), n)
 					if err := f.write(conn, 3, req.msgNum, 200, 0, ext, frame); err != nil {
 						return
 					}
+					// one audio frame for every three of video is close
+					// enough to the 64 ms of a camera
+					if f.audio != "" && n%3 == 0 && time.Since(start) >= f.audioDelay {
+						if err := f.write(conn, 3, req.msgNum, 200, 0, ext, fakeAudioPacket(f.audio)); err != nil {
+							return
+						}
+					}
 				}
-			}()
+			}(stop)
+
+		case req.msgID == 4: // preview stop
+			if stop != nil {
+				close(stop)
+				stop = nil
+			}
+			_ = f.write(conn, 4, req.msgNum, 200, 0, nil, nil)
 
 		case req.msgID == 10: // talk ability
 			var body []byte
 			if f.talkStatus == 200 {
-				body = f.seal([]byte(fakeTalkAbility))
+				body = f.seal([]byte(f.talkAbility))
 			}
 			_ = f.write(conn, 10, req.msgNum, f.talkStatus, 0, nil, body)
 
@@ -359,9 +435,257 @@ func TestProbeDoesNotWaitLongForMissingAudio(t *testing.T) {
 	if got := len(c.GetMedias()); got != 2 {
 		t.Fatalf("medias = %d, want 2", got)
 	}
-	// everything since the keyframe is kept, so playback has no hole
-	if len(c.probeBuf) < 10 || c.probeBuf[0].Kind != baichuan.MediaPacketIFrame {
-		t.Fatalf("probe kept %d packets, want the keyframe and what followed", len(c.probeBuf))
+	// What follows the latest keyframe is kept, so playback has no hole. It
+	// is handed out in one burst, which has to fit a consumer's queue.
+	if len(c.probeBuf) == 0 || c.probeBuf[0].Kind != baichuan.MediaPacketIFrame {
+		t.Fatalf("probe kept %d packets, want a keyframe and what followed", len(c.probeBuf))
+	}
+	if len(c.probeBuf) > probeBufferFrames {
+		t.Fatalf("probe kept %d frames, want at most %d", len(c.probeBuf), probeBufferFrames)
+	}
+}
+
+// receive attaches a consumer to the first media of a kind and returns what
+// it gets.
+func receive(t *testing.T, c *Client, kind string) <-chan *core.Packet {
+	t.Helper()
+	for _, media := range c.GetMedias() {
+		if media.Kind != kind || media.Direction != core.DirectionRecvonly {
+			continue
+		}
+		codec := media.Codecs[0]
+		track, err := c.GetTrack(media, codec)
+		if err != nil {
+			t.Fatalf("GetTrack() error = %v", err)
+		}
+		out := make(chan *core.Packet, 1024)
+		sender := core.NewSender(media, codec)
+		sender.Handler = func(packet *core.Packet) {
+			select {
+			case out <- packet:
+			default:
+			}
+		}
+		sender.HandleRTP(track)
+		t.Cleanup(sender.Close)
+		// pkg/core attaches a consumer to a receiver without a lock. When
+		// the stream is already running, taking the lock that Start takes
+		// for every packet orders the two for the race detector.
+		c.tracks()
+		return out
+	}
+	t.Fatalf("no %s media", kind)
+	return nil
+}
+
+func next(t *testing.T, packets <-chan *core.Packet) *core.Packet {
+	t.Helper()
+	select {
+	case packet := <-packets:
+		return packet
+	case <-time.After(3 * time.Second):
+		t.Fatal("no packet from the camera")
+		return nil
+	}
+}
+
+func startInBackground(t *testing.T, c *Client) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = c.Start()
+	}()
+	t.Cleanup(func() {
+		_ = c.Close()
+		<-done
+	})
+}
+
+// Start has to hand out what Probe read: the stream begins with the keyframe
+// Probe kept and goes on from there without a hole, with and without the
+// second of waiting that a camera without audio costs.
+func TestStartReplaysWhatProbeRead(t *testing.T) {
+	for _, audio := range []string{"adts", ""} {
+		t.Run("audio="+audio, func(t *testing.T) {
+			cam := newFakeCamera(t)
+			cam.audio = audio
+
+			c := dialFake(t, cam, "main")
+			if err := c.Probe(); err != nil {
+				t.Fatalf("Probe() error = %v", err)
+			}
+			if len(c.probeBuf) == 0 {
+				t.Fatal("Probe() kept nothing")
+			}
+			annexb := c.probeBuf[0].Data
+			first := decodeFrameNumber(annexb[len(annexb)-504:])
+
+			video := receive(t, c, core.KindVideo)
+			startInBackground(t, c)
+
+			for i := 0; i < 80; i++ {
+				n, keyframe, ok := frameNumber(next(t, video).Payload)
+				if !ok {
+					t.Fatalf("packet %d is not a frame of the fake camera", i)
+				}
+				if n != first+i {
+					t.Fatalf("packet %d is frame %d, want %d (the stream starts at frame %d)", i, n, first+i, first)
+				}
+				if i == 0 && !keyframe {
+					t.Fatal("the stream does not start with a keyframe")
+				}
+			}
+		})
+	}
+}
+
+func TestAudioWithAndWithoutADTSHeaders(t *testing.T) {
+	for _, mode := range []string{"adts", "raw"} {
+		t.Run(mode, func(t *testing.T) {
+			cam := newFakeCamera(t)
+			cam.audio = mode
+
+			c := dialFake(t, cam, "main")
+			if err := c.Probe(); err != nil {
+				t.Fatalf("Probe() error = %v", err)
+			}
+			if c.rawAAC != (mode == "raw") {
+				t.Fatalf("rawAAC = %v for a camera sending %s", c.rawAAC, mode)
+			}
+
+			audio := receive(t, c, core.KindAudio)
+			startInBackground(t, c)
+
+			for i := 0; i < 5; i++ {
+				if packet := next(t, audio); !bytes.Equal(packet.Payload, fakeAACFrame) {
+					t.Fatalf("audio packet %d = %x, want the frame %x", i, packet.Payload, fakeAACFrame)
+				}
+			}
+		})
+	}
+}
+
+// A source can be started for its talkback track alone. A consumer that asks
+// for video later has to get it.
+func TestTrackRequestedAfterStartGetsTheStream(t *testing.T) {
+	cam := newFakeCamera(t)
+	c := dialFake(t, cam, "main")
+	if err := c.Probe(); err != nil {
+		t.Fatalf("Probe() error = %v", err)
+	}
+
+	startInBackground(t, c)
+	eventually(t, "preview to be stopped", func() bool { return len(cam.received(4)) == 1 })
+
+	video := receive(t, c, core.KindVideo)
+	n, keyframe, ok := frameNumber(next(t, video).Payload)
+	if !ok || !keyframe || n != 0 {
+		t.Fatalf("first packet: frame %d keyframe=%v ok=%v, want the first keyframe of a new preview", n, keyframe, ok)
+	}
+	if got := len(cam.received(3)); got != 2 {
+		t.Fatalf("preview requests = %d, want 2", got)
+	}
+}
+
+// Audio that starts after Probe gave up on it has no track. The source is
+// remembered, so the next connection waits long enough to find it.
+func TestLateAudioIsFoundOnTheNextConnection(t *testing.T) {
+	cam := newFakeCamera(t)
+	cam.audio = "adts"
+	cam.audioDelay = 1500 * time.Millisecond
+
+	c := dialFake(t, cam, "main")
+	t.Cleanup(func() { audioSeen.Delete(c.audioKey()) })
+
+	if err := c.Probe(); err != nil {
+		t.Fatalf("Probe() error = %v", err)
+	}
+	if got := len(c.GetMedias()); got != 2 {
+		t.Fatalf("medias on the first connection = %d, want video and talkback", got)
+	}
+
+	receive(t, c, core.KindVideo)
+	startInBackground(t, c)
+	eventually(t, "the late audio to be noticed", func() bool {
+		_, ok := audioSeen.Load(c.audioKey())
+		return ok
+	})
+	_ = c.Close()
+
+	again := dialFake(t, cam, "main")
+	if err := again.Probe(); err != nil {
+		t.Fatalf("Probe() error = %v", err)
+	}
+	if got := len(again.GetMedias()); got != 3 {
+		t.Fatalf("medias on the second connection = %d, want video, audio and talkback", got)
+	}
+	if len(again.probeBuf) > probeBufferFrames+probeBufferFrames/3+1 {
+		t.Fatalf("probe kept %d packets while it waited for audio", len(again.probeBuf))
+	}
+}
+
+// Start replays the buffer in one burst, so it may not outgrow the queue of a
+// consumer, however long Probe waits and however far apart keyframes are.
+func TestProbeBufferIsBounded(t *testing.T) {
+	c := &Client{}
+	frame := baichuan.MediaPacket{Kind: baichuan.MediaPacketPFrame, Data: make([]byte, 100)}
+
+	for i := 0; i < probeBufferFrames; i++ {
+		if !c.keepForStart(frame) {
+			t.Fatalf("frame %d was refused, want room for %d", i, probeBufferFrames)
+		}
+	}
+	if c.keepForStart(frame) {
+		t.Fatalf("frame %d was kept, want the buffer to be full", probeBufferFrames)
+	}
+	if c.probeBufAt.IsZero() {
+		t.Fatal("the time of the first frame was not recorded")
+	}
+
+	c.dropProbeBuffer()
+	if !c.keepForStart(frame) || len(c.probeBuf) != 1 {
+		t.Fatal("the buffer does not start over after it was dropped")
+	}
+}
+
+func TestParseSource(t *testing.T) {
+	for _, bad := range []string{
+		"reolink://admin:pw@/main",
+		"reolink://admin:pw@192.168.1.2:0/main",
+		"reolink://admin:pw@192.168.1.2:70000/main",
+		"reolink://admin:pw@192.168.1.2/main?channel=256",
+		"reolink://admin:pw@192.168.1.2/main?channel=-1",
+		"reolink://admin:pw@192.168.1.2/main?channel=one",
+	} {
+		if _, _, err := parseSource(bad); err == nil {
+			t.Errorf("parseSource(%q) = nil error, want one", bad)
+		}
+	}
+
+	c, cfg, err := parseSource("reolink://admin:pw@192.168.1.2/sub?channel=3&video=0&backchannel=false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Host != "192.168.1.2" || cfg.UID != "" || cfg.Username != "admin" || cfg.Password != "pw" {
+		t.Errorf("config = %+v", cfg)
+	}
+	if cfg.Logf == nil {
+		t.Error("protocol log is not connected")
+	}
+	if c.stream != baichuan.StreamSub || c.channel != 3 || c.videoEnabled || !c.audioEnabled || c.backchannelEnabled {
+		t.Errorf("stream=%v channel=%d video=%v audio=%v backchannel=%v",
+			c.stream, c.channel, c.videoEnabled, c.audioEnabled, c.backchannelEnabled)
+	}
+
+	// a UID has no port: with one, the same text is a host name
+	_, cfg, err = parseSource("reolink://admin:pw@9527000000000000/main")
+	if err != nil || cfg.UID != "9527000000000000" || cfg.Host != "" {
+		t.Errorf("UID source: config = %+v, err = %v", cfg, err)
+	}
+	_, cfg, err = parseSource("reolink://admin:pw@9527000000000000:9000/main")
+	if err != nil || cfg.UID != "" || cfg.Host != "9527000000000000" || cfg.Port != 9000 {
+		t.Errorf("UID with port: config = %+v, err = %v", cfg, err)
 	}
 }
 
@@ -407,6 +731,9 @@ func TestStartWithoutReceiversStopsPreview(t *testing.T) {
 
 	// a second Close must be harmless
 	_ = c.Close()
+	if got := len(cam.received(4)); got != 1 {
+		t.Fatalf("preview stop requests = %d, want 1", got)
+	}
 }
 
 func TestStartWithoutReceiversReportsDisconnect(t *testing.T) {
@@ -470,6 +797,41 @@ func TestTalkSetupFailureIsNotRetriedPerPacket(t *testing.T) {
 	}
 }
 
+// A refusal is final for a long while; anything else is tried again sooner.
+func TestTalkRetryDelays(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status  uint16
+		ability string
+		delay   time.Duration
+	}{
+		"refused":           {status: 400, delay: talkUnsupportedDelay},
+		"unreadable answer": {status: 200, ability: "<body><TalkAbility", delay: talkRetryDelay},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cam := newFakeCamera(t)
+			cam.talkStatus, cam.talkAbility = tc.status, tc.ability
+
+			c := dialFake(t, cam, "main?video=false&audio=false")
+			if err := c.Probe(); err != nil {
+				t.Fatalf("Probe() error = %v", err)
+			}
+			track := addTalkTrack(t, c)
+
+			var wait time.Duration
+			eventually(t, "talk setup to fail", func() bool {
+				track.WriteRTP(&rtp.Packet{Payload: make([]byte, 160)})
+				c.talkMu.Lock()
+				defer c.talkMu.Unlock()
+				wait = time.Until(c.talkRetryAt)
+				return wait > 0
+			})
+			if wait < tc.delay-3*time.Second || wait > tc.delay {
+				t.Fatalf("next attempt in %s, want %s", wait.Round(time.Second), tc.delay)
+			}
+		})
+	}
+}
+
 func TestTalkSession(t *testing.T) {
 	cam := newFakeCamera(t)
 	cam.talkStatus = 200
@@ -518,6 +880,14 @@ func TestTalkSession(t *testing.T) {
 	if got := binary.LittleEndian.Uint16(payload[10:]); got != 256 {
 		t.Fatalf("half block size = %d, want 256", got)
 	}
+
+	_ = c.Close()
+	c.talkMu.Lock()
+	open := c.talkSession != nil
+	c.talkMu.Unlock()
+	if open {
+		t.Fatal("Close() left the talk session open")
+	}
 }
 
 // Battery cameras ask message 234 and hang up when it goes unanswered.
@@ -529,7 +899,8 @@ func TestCameraKeepAliveIsAnswered(t *testing.T) {
 
 	eventually(t, "keep-alive answer", func() bool { return len(cam.received(234)) > 0 })
 
-	answer := cam.received(234)[0]
+	answers := cam.received(234)
+	answer := answers[0]
 	if answer.msgNum != 4242 || answer.code != 200 {
 		t.Fatalf("keep-alive answer msg_num=%d status=%d, want 4242 and 200", answer.msgNum, answer.code)
 	}

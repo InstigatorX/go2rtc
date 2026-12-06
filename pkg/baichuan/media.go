@@ -58,12 +58,18 @@ func (p *MediaParser) AppendMessage(data []byte, startsPacket bool) ([]MediaPack
 	var dropErr error
 
 	beginsPacket := isMediaMagic(data)
-	if startsPacket && beginsPacket && len(p.buf) > 0 {
+	switch {
+	case !beginsPacket || len(p.buf) == 0:
+	case startsPacket:
 		// A new packet starts here, so whatever is still buffered is either
 		// trailing filler or a packet that lost one of its messages.
 		if isMediaMagic(p.buf) {
 			dropErr = fmt.Errorf("incomplete bcmedia packet dropped (%d bytes)", len(p.buf))
 		}
+		p.reset()
+	case p.after:
+		// A few bytes behind the last packet that were neither padding nor
+		// the start of a packet: filler too short to tell until now.
 		p.reset()
 	}
 
@@ -106,6 +112,14 @@ func (p *MediaParser) AppendMessage(data []byte, startsPacket bool) ([]MediaPack
 		}
 		out = append(out, packet)
 	}
+}
+
+// Gap tells the parser that messages were lost before the next one. It drops
+// what it holds and waits for a message that begins with a packet, instead of
+// completing a packet with the bytes of another.
+func (p *MediaParser) Gap() {
+	p.reset()
+	p.lost = true
 }
 
 func (p *MediaParser) reset() {

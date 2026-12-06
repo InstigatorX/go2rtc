@@ -35,8 +35,8 @@ streams:
 | Query Parameter | Default Value | Description |
 |-----------------|---------------|-------------|
 | `channel`       | `0`           | The camera video channel/lens number (starts at `0` for single-lens and multi-lens cameras). |
-| `video`         | `true`        | Set to `false` to completely disable the video track. |
-| `audio`         | `true`        | Set to `false` to completely disable the incoming audio track. |
+| `video`         | `true`        | Set to `false` (or `0`) to completely disable the video track. |
+| `audio`         | `true`        | Set to `false` (or `0`) to completely disable the incoming audio track. |
 | `backchannel`   | `true`        | Set to `false` (or `0`) to disable two-way audio (talkback) on this stream. |
 
 ## Two-Way Audio (Talkback)
@@ -96,6 +96,8 @@ streams:
 
 A camera without a speaker refuses talkback. The refusal is logged at debug level and the camera is asked again at most once a minute.
 
+If the RTSP source offers a backchannel of its own, as Reolink doorbells do, it is listed first and gets the microphone. Put the `reolink` source first, or append `#backchannel=0` to the RTSP source, to send talkback over Baichuan.
+
 ## Idle Connection Management
 
 By default, `go2rtc` only dials and connects to your Reolink cameras when a client is actively watching. When the last client closes the stream, `go2rtc` waits 30 seconds (idle timeout) and then completely tears down the TCP connection to the camera, freeing up all of the camera's internal sockets and CPU resources.
@@ -108,9 +110,9 @@ If your camera's IP address changes frequently (dynamic DHCP) or if you want to 
 2. When the stream is requested, the driver broadcasts local UDP discovery packets on ports `2015` and `2018`.
 3. The camera automatically answers, and a highly efficient, reliable P2P UDP transport layer is established on your LAN completely bypassing static IP configurations!
 
-A host is treated as a UID when it is exactly 16 letters and digits with no port. Anything else, including IPv6 addresses and host names, is dialled over TCP; add the port (`:9000`) to force TCP for a host name that happens to look like a UID.
+A host is treated as a UID when it is exactly 16 letters and digits, at least one of them a digit, with no port. Anything else, including IPv6 addresses and host names, is dialled over TCP; add the port (`:9000`) to force TCP for a host name that happens to look like a UID.
 
-The session ends, and the stream reconnects, when the camera has been silent for 15 seconds.
+The session ends, and the stream reconnects, when the camera has been silent for 15 seconds. A TCP connection is given 20 seconds while a stream is running.
 
 > [!NOTE]
 > This is a local-only feature. WAN/Remote P2P (connecting across firewalls when the camera is not on the same LAN) is not supported to ensure your IoT data is kept strictly inside your own private network.

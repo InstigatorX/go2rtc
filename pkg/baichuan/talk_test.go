@@ -2,6 +2,7 @@ package baichuan
 
 import (
 	"encoding/binary"
+	"encoding/xml"
 	"testing"
 )
 
@@ -95,5 +96,89 @@ func TestADPCMEncoderRoundTripBlock(t *testing.T) {
 	avgError := totalError / int64(len(input))
 	if avgError > 2500 {
 		t.Fatalf("average reconstruction error = %d, want <= 2500", avgError)
+	}
+}
+
+// The ability document as a camera sends it: lists with several entries, from
+// which the client has to pick what the official client picks.
+func TestDefaultTalkConfigFromCameraXML(t *testing.T) {
+	const ability = `<?xml version="1.0" encoding="UTF-8" ?>
+<body>
+<TalkAbility version="1.1">
+<duplexList>
+<duplex>HDX</duplex>
+<duplex>FDX</duplex>
+</duplexList>
+<audioStreamModeList>
+<audioStreamMode>mixAudioStream</audioStreamMode>
+<audioStreamMode>followVideoStream</audioStreamMode>
+</audioStreamModeList>
+<audioConfigList>
+<audioConfig>
+<priority>0</priority>
+<audioType>adpcm</audioType>
+<sampleRate>16000</sampleRate>
+<samplePrecision>16</samplePrecision>
+<lengthPerEncoder>1024</lengthPerEncoder>
+<soundTrack>mono</soundTrack>
+</audioConfig>
+</audioConfigList>
+</TalkAbility>
+</body>
+`
+	var body talkAbilityBody
+	if err := xml.Unmarshal([]byte(ability), &body); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+
+	cfg, err := defaultTalkConfig(0, body.TalkAbility)
+	if err != nil {
+		t.Fatalf("defaultTalkConfig() error = %v", err)
+	}
+	if cfg.Duplex != "FDX" {
+		t.Errorf("Duplex = %q, want FDX", cfg.Duplex)
+	}
+	if cfg.AudioStreamMode != "followVideoStream" {
+		t.Errorf("AudioStreamMode = %q, want followVideoStream", cfg.AudioStreamMode)
+	}
+	if cfg.AudioConfig.LengthPerEncode != 1024 || cfg.AudioConfig.SampleRate != 16000 {
+		t.Errorf("AudioConfig = %+v", cfg.AudioConfig)
+	}
+}
+
+// Cameras write one element per line. An element without a value has to stay
+// on its line, or the line break becomes its value.
+func TestMarshalCameraXMLLayout(t *testing.T) {
+	type inner struct {
+		Name  string `xml:"name"`
+		Empty string `xml:"empty"`
+	}
+	type doc struct {
+		XMLName xml.Name `xml:"body"`
+		Inner   inner    `xml:"Inner"`
+	}
+
+	got, err := marshalCameraXML(doc{Inner: inner{Name: "a<b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n" +
+		"<body>\n<Inner>\n<name>a&lt;b</name>\n<empty></empty>\n</Inner>\n</body>\n"
+	if string(got) != want {
+		t.Fatalf("marshalCameraXML() =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// The extension of a talk message, as the official client sends it.
+func TestTalkExtensionLayout(t *testing.T) {
+	one := 1
+	got, err := marshalCameraXML(talkExtension{Version: "1.1", ChannelID: 0, BinaryData: &one})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n" +
+		"<Extension version=\"1.1\">\n<binaryData>1</binaryData>\n<channelId>0</channelId>\n</Extension>\n"
+	if string(got) != want {
+		t.Fatalf("talk extension =\n%s\nwant\n%s", got, want)
 	}
 }

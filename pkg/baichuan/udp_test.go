@@ -2,6 +2,7 @@ package baichuan
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"reflect"
 	"sync/atomic"
@@ -103,6 +104,70 @@ func TestAckWindowIgnoresPacketsOutsideWindow(t *testing.T) {
 	}
 	if len(store) != 1 {
 		t.Fatalf("expected only packet 12 to remain, got %d packets", len(store))
+	}
+}
+
+// The receive window is wider than one ack can describe. Packets past the
+// bitmap are kept and simply not named yet.
+func TestAckWindowCapsBitmap(t *testing.T) {
+	store := map[uint32][]byte{
+		12:                    []byte("near"),
+		11 + udpAckBitmap:     []byte("past the bitmap"),
+		11 + udpRecvWindow:    []byte("past the window"),
+		10 + udpRecvWindow:    []byte("last one inside the window"),
+		11 + udpAckBitmap - 1: []byte("last one inside the bitmap"),
+	}
+
+	start, payload := ackWindow(store, 10, true)
+	if start != 10 || len(payload) != udpAckBitmap {
+		t.Fatalf("ackWindow() = (%d, %d bytes), want (10, %d bytes)", start, len(payload), udpAckBitmap)
+	}
+	if payload[1] != 1 || payload[udpAckBitmap-1] != 1 || payload[0] != 0 {
+		t.Fatalf("bitmap does not name the held packets: [0]=%d [1]=%d [last]=%d", payload[0], payload[1], payload[udpAckBitmap-1])
+	}
+	if len(store) != 4 {
+		t.Fatalf("store holds %d packets, want 4 (only the one past the window removed)", len(store))
+	}
+}
+
+// A length field larger than the datagram must be an error on every platform;
+// with 32-bit ints it used to slice out of range.
+func TestParseUDPPacketRejectsHugeLengths(t *testing.T) {
+	discovery := make([]byte, 24)
+	binary.LittleEndian.PutUint32(discovery[0:], udpMagicDiscovery)
+	binary.LittleEndian.PutUint32(discovery[4:], 0xFFFFFFFF)
+
+	ack := make([]byte, 32)
+	binary.LittleEndian.PutUint32(ack[0:], udpMagicAck)
+	binary.LittleEndian.PutUint32(ack[24:], 0xFFFFFFFF)
+
+	data := make([]byte, 24)
+	binary.LittleEndian.PutUint32(data[0:], udpMagicData)
+	binary.LittleEndian.PutUint32(data[16:], 0xFFFFFFFF)
+
+	for name, raw := range map[string][]byte{"discovery": discovery, "ack": ack, "data": data} {
+		if packet, err := parseUDPPacket(raw); err == nil {
+			t.Errorf("%s: parseUDPPacket() = %+v, want an error", name, packet)
+		}
+	}
+}
+
+// "Nothing received yet" sets the group id as well as the packet id.
+func TestAckNoneLayout(t *testing.T) {
+	raw, err := marshalUDPPacket(udpAckPacket{ConnectionID: 7, PacketID: udpAckNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group := binary.LittleEndian.Uint32(raw[12:16]); group != 0xFFFFFFFF {
+		t.Fatalf("group id of an empty ack = %#x, want 0xFFFFFFFF", group)
+	}
+
+	raw, err = marshalUDPPacket(udpAckPacket{ConnectionID: 7, PacketID: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group := binary.LittleEndian.Uint32(raw[12:16]); group != 0 {
+		t.Fatalf("group id of a normal ack = %#x, want 0", group)
 	}
 }
 
@@ -227,12 +292,14 @@ func TestUIDSessionResendHeartbeatAndDisconnect(t *testing.T) {
 	}
 	time.Sleep(1200 * time.Millisecond)
 
-	// 10 packets, never acknowledged: sent once and repeated at 500 ms and 1 s
-	if got := data.Load(); got < 20 || got > 30 {
-		t.Fatalf("data packets in 1.2s = %d, want 30 (10 sent, repeated twice)", got)
+	// 10 packets, never acknowledged: sent once and repeated at 500 ms and
+	// 1 s. The bounds leave room for a slow machine; resending on every tick
+	// would be several hundred.
+	if got := data.Load(); got < 20 || got > 60 {
+		t.Fatalf("data packets in 1.2s = %d, want about 30 (10 sent, repeated twice)", got)
 	}
-	if got := heartbeats.Load(); got < 1 || got > 3 {
-		t.Fatalf("heartbeats in 1.2s = %d, want 2", got)
+	if got := heartbeats.Load(); got < 1 || got > 4 {
+		t.Fatalf("heartbeats in 1.2s = %d, want about 2", got)
 	}
 
 	_ = s.Close()

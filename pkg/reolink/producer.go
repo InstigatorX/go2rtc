@@ -27,9 +27,16 @@ const (
 	// probeAudioGrace is how long Probe keeps waiting for audio once it has
 	// the video codec. A camera with audio sends a frame every 64 ms, so one
 	// that is still silent after this has its microphone off or has none.
-	probeAudioGrace = time.Second
-	// probeBufferLimit bounds what Probe keeps for Start to replay.
-	probeBufferLimit = 32 << 20
+	// A source that has sent audio before gets probeAudioGraceKnown, because
+	// consumers that are already connected lose the track for good if a
+	// reconnect comes up without it.
+	probeAudioGrace      = time.Second
+	probeAudioGraceKnown = 4 * time.Second
+	// probeBufferLimit and probeBufferFrames bound what Probe keeps for Start
+	// to replay. Start hands the frames out in one burst, which has to fit
+	// the queue of a consumer (64 frames).
+	probeBufferLimit  = 32 << 20
+	probeBufferFrames = 48
 )
 
 func (c *Client) Probe() error {
@@ -50,6 +57,15 @@ func (c *Client) Probe() error {
 
 		if vcodec, acodec, err = c.probeCodecs(reader); err != nil {
 			return err
+		}
+
+		if c.videoEnabled && c.audioEnabled {
+			if acodec != nil {
+				audioSeen.Store(c.audioKey(), struct{}{})
+			} else {
+				audioSeen.Delete(c.audioKey())
+				c.noAudioMedia = true
+			}
 		}
 	}
 
@@ -103,6 +119,11 @@ func (c *Client) probeCodecs(reader *baichuan.MediaReader) (vcodec, acodec *core
 	var audioGrace <-chan time.Time
 	timeout := time.After(probeTimeout)
 
+	grace := probeAudioGrace
+	if _, ok := audioSeen.Load(c.audioKey()); ok {
+		grace = probeAudioGraceKnown
+	}
+
 	for (c.videoEnabled && vcodec == nil) || (c.audioEnabled && acodec == nil) {
 		select {
 		case <-timeout:
@@ -113,7 +134,7 @@ func (c *Client) probeCodecs(reader *baichuan.MediaReader) (vcodec, acodec *core
 			return vcodec, acodec, nil
 
 		case <-audioGrace:
-			c.logDebug("no audio within %s of the keyframe, proceeding without it", probeAudioGrace)
+			c.logDebug("no audio within %s of the keyframe, proceeding without it", grace)
 			return vcodec, acodec, nil
 
 		case packet, ok := <-reader.Packets:
@@ -132,19 +153,26 @@ func (c *Client) probeCodecs(reader *baichuan.MediaReader) (vcodec, acodec *core
 				if vcodec == nil {
 					continue
 				}
-				c.probeBuf, c.probeBufBytes = nil, 0
+				c.dropProbeBuffer()
 				c.keepForStart(packet)
 				if c.audioEnabled && acodec == nil {
-					audioGrace = time.After(probeAudioGrace)
+					audioGrace = time.After(grace)
 				}
 				continue
+
+			case packet.Kind == baichuan.MediaPacketIFrame && vcodec != nil:
+				// Still waiting for audio. This keyframe is the better place
+				// to start: less to replay, and closer to live.
+				c.dropProbeBuffer()
 
 			case (packet.Kind == baichuan.MediaPacketAAC || packet.Kind == baichuan.MediaPacketADPCM) && c.audioEnabled && acodec == nil:
 				acodec = c.probeAudioCodec(packet)
 			}
 
-			if vcodec != nil {
-				c.keepForStart(packet)
+			if vcodec != nil && !c.keepForStart(packet) {
+				// Whatever comes next would leave a hole behind the buffer.
+				c.logDebug("probe buffer full, proceeding with available codecs")
+				return vcodec, acodec, nil
 			}
 		}
 	}
@@ -152,13 +180,27 @@ func (c *Client) probeCodecs(reader *baichuan.MediaReader) (vcodec, acodec *core
 	return vcodec, acodec, nil
 }
 
-// keepForStart saves a packet read during Probe for Start to replay.
-func (c *Client) keepForStart(packet baichuan.MediaPacket) {
-	if c.probeBufBytes+len(packet.Data) > probeBufferLimit {
-		return
+// keepForStart saves a packet read during Probe for Start to replay. It
+// reports false when the buffer cannot take it.
+func (c *Client) keepForStart(packet baichuan.MediaPacket) bool {
+	video := packet.Kind == baichuan.MediaPacketIFrame || packet.Kind == baichuan.MediaPacketPFrame
+	if c.probeBufBytes+len(packet.Data) > probeBufferLimit || (video && c.probeBufFrames >= probeBufferFrames) {
+		return false
+	}
+	if len(c.probeBuf) == 0 {
+		c.probeBufAt = time.Now()
 	}
 	c.probeBuf = append(c.probeBuf, packet)
 	c.probeBufBytes += len(packet.Data)
+	if video {
+		c.probeBufFrames++
+	}
+	return true
+}
+
+func (c *Client) dropProbeBuffer() {
+	c.probeBuf, c.probeBufBytes, c.probeBufFrames = nil, 0, 0
+	c.probeBufAt = time.Time{}
 }
 
 // probeVideoCodec builds the codec from a keyframe. It returns nil for a
@@ -229,14 +271,25 @@ func (c *Client) probeAudioCodec(packet baichuan.MediaPacket) *core.Codec {
 }
 
 func (c *Client) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, error) {
+	c.mu.Lock()
 	for _, track := range c.receivers {
 		if track.Codec == codec {
+			c.mu.Unlock()
 			return track, nil
 		}
 	}
 
 	track := core.NewReceiver(media, codec)
-	c.receivers = append(c.receivers, track)
+	// appended to a copy: Start reads the slice it got from tracks() while
+	// this runs
+	c.receivers = append(c.receivers[:len(c.receivers):len(c.receivers)], track)
+	c.mu.Unlock()
+
+	// Start may be waiting because nobody wanted a track
+	select {
+	case c.wakeCh() <- struct{}{}:
+	default:
+	}
 
 	return track, nil
 }
@@ -246,15 +299,15 @@ func (c *Client) Start() error {
 	reader := c.reader
 	c.mu.Unlock()
 
-	c.logDebug("Start() called, receivers=%d reader=%v", len(c.receivers), reader != nil)
+	c.logDebug("Start() called, receivers=%d reader=%v", len(c.tracks()), reader != nil)
 
-	if len(c.receivers) == 0 {
+	if len(c.tracks()) == 0 {
 		// Only talkback is used. Stop the preview Probe started: nothing
 		// reads it, and the camera would keep sending it regardless.
 		if reader := c.takeReader(); reader != nil {
 			reader.Close()
 		}
-		c.probeBuf, c.probeBufBytes = nil, 0
+		c.dropProbeBuffer()
 		c.logDebug("no receivers, backchannel-only stream started")
 
 		var disconnected <-chan struct{}
@@ -266,6 +319,11 @@ func (c *Client) Start() error {
 			return nil
 		case <-disconnected:
 			return c.disconnectErr()
+		case <-c.wakeCh():
+			// A consumer wants video or audio after all: ask the camera
+			// for the stream again.
+			c.logDebug("track requested, starting the stream")
+			reader = nil
 		}
 	}
 
@@ -281,6 +339,9 @@ func (c *Client) Start() error {
 		reader, err = c.bc.StartPreview(ctx, c.channel, c.stream)
 		cancel()
 		if err != nil {
+			if c.isClosed() {
+				return nil
+			}
 			return err
 		}
 		c.setReader(reader)
@@ -292,7 +353,7 @@ func (c *Client) Start() error {
 	for _, packet := range c.probeBuf {
 		c.processPacket(packet, &videoCount, &audioCount)
 	}
-	c.probeBuf, c.probeBufBytes = nil, 0
+	c.dropProbeBuffer()
 
 	for {
 		packet, ok := <-reader.Packets
@@ -330,6 +391,7 @@ func (c *Client) disconnectErr() error {
 
 func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCount *int) {
 	c.recv += len(packet.Data)
+	receivers := c.tracks()
 
 	switch packet.Kind {
 	case baichuan.MediaPacketIFrame, baichuan.MediaPacketPFrame:
@@ -365,6 +427,11 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 		if !c.baseSet {
 			c.baseTicks = continuousUS
 			c.baseTime = time.Now()
+			if !c.probeBufAt.IsZero() {
+				// replayed from Probe: the stream began when this frame
+				// arrived, not now
+				c.baseTime = c.probeBufAt
+			}
 			c.baseSet = true
 		} else if c.baseTicks == 0 {
 			// Audio started first. Initialize baseTicks based on elapsed time.
@@ -402,7 +469,7 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 			Payload: packet.Data,
 		}
 
-		for _, receiver := range c.receivers {
+		for _, receiver := range receivers {
 			if receiver.Codec.Name == core.CodecH264 || receiver.Codec.Name == core.CodecH265 {
 				if receiver.Codec.Name == core.CodecH264 && packet.Codec != "H264" {
 					continue
@@ -422,7 +489,7 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 				*videoCount, packet.Codec, packet.Kind, len(pkt.Payload), pkt.Timestamp)
 		}
 	case baichuan.MediaPacketAAC:
-		if !c.audioEnabled {
+		if !c.audioEnabled || c.lateAudio() {
 			return
 		}
 		var pkts []*core.Packet
@@ -469,7 +536,7 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 		}
 
 		var clockRate uint32 = 16000
-		for _, receiver := range c.receivers {
+		for _, receiver := range receivers {
 			if receiver.Codec.Name == core.CodecAAC {
 				clockRate = receiver.Codec.ClockRate
 				break
@@ -525,7 +592,7 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 			outPkts = append(outPkts, pkt)
 		}
 
-		for _, receiver := range c.receivers {
+		for _, receiver := range receivers {
 			if receiver.Codec.Name == core.CodecAAC {
 				for _, pkt := range outPkts {
 					clone := *pkt
@@ -540,7 +607,7 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 				*audioCount, len(outPkts[0].Payload), outPkts[0].Timestamp)
 		}
 	case baichuan.MediaPacketADPCM:
-		if !c.audioEnabled {
+		if !c.audioEnabled || c.lateAudio() {
 			return
 		}
 		if c.adpcmDecoder == nil {
@@ -555,7 +622,7 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 		}
 
 		var clockRate uint32 = 8000
-		for _, receiver := range c.receivers {
+		for _, receiver := range receivers {
 			if receiver.Codec.Name == core.CodecPCMA {
 				clockRate = receiver.Codec.ClockRate
 				break
@@ -631,7 +698,7 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 			outPkts = append(outPkts, pkt)
 		}
 
-		for _, receiver := range c.receivers {
+		for _, receiver := range receivers {
 			if receiver.Codec.Name == core.CodecPCMA {
 				for _, pkt := range outPkts {
 					clone := *pkt
@@ -648,6 +715,21 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 	}
 }
 
+// lateAudio reports whether the stream was set up without audio. The audio
+// that arrives then has no track to go to; the source is remembered, so the
+// next connection waits for it.
+func (c *Client) lateAudio() bool {
+	if !c.noAudioMedia {
+		return false
+	}
+	if !c.lateAudioLogged {
+		c.lateAudioLogged = true
+		audioSeen.Store(c.audioKey(), struct{}{})
+		c.logWarn("camera started sending audio after the stream was set up, it will be there after the next reconnect")
+	}
+	return true
+}
+
 func (c *Client) guardedVideoUS() uint64 {
 	offsetUS := int64(int32(c.videoRTP.offset)) * 1_000_000 / 90000
 	guarded := int64(c.lastVideoUS) + offsetUS
@@ -658,7 +740,7 @@ func (c *Client) guardedVideoUS() uint64 {
 }
 
 func (c *Client) Stop() error {
-	for _, receiver := range c.receivers {
+	for _, receiver := range c.tracks() {
 		receiver.Close()
 	}
 	if c.sender != nil {
@@ -674,7 +756,7 @@ func (c *Client) MarshalJSON() ([]byte, error) {
 		Protocol:   "baichuan",
 		Medias:     c.medias,
 		Recv:       c.recv,
-		Receivers:  c.receivers,
+		Receivers:  c.tracks(),
 		Send:       c.send,
 	}
 	if c.sender != nil {

@@ -157,6 +157,9 @@ type Message struct {
 	XML           string
 	Binary        bool
 	ExtensionMeta *Extension
+	// Gap is set on the first message a subscriber receives after messages
+	// for it had to be dropped because its queue was full.
+	Gap bool
 }
 
 func (m *Message) success() error {

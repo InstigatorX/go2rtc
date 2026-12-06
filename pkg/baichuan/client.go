@@ -11,13 +11,18 @@ import (
 	"time"
 )
 
-const (
-	pingInterval         = 5 * time.Second
-	udpKeepAliveInterval = 500 * time.Millisecond
-	// idleTimeout closes a connection the camera has sent nothing on. Any
-	// message counts, so a camera that ignores pings but keeps streaming stays
-	// connected.
+// variables only so that tests can shorten them
+var (
+	pingInterval = 5 * time.Second
+	// idleTimeout closes a connection the camera has sent nothing on while
+	// something was due: a preview is running, or the camera is one that
+	// answers pings. Any message counts, so a camera that ignores pings but
+	// keeps streaming stays connected.
 	idleTimeout = 20 * time.Second
+)
+
+const (
+	udpKeepAliveInterval = 500 * time.Millisecond
 	// writeTimeout bounds a TCP write to a camera that stopped reading.
 	writeTimeout = 10 * time.Second
 	// dropLogInterval limits how often dropped messages are reported.
@@ -49,7 +54,7 @@ type Client struct {
 	pending   map[pendingKey]chan *Message
 
 	subMu sync.RWMutex
-	subs  map[uint32]map[chan *Message]struct{}
+	subs  map[uint32]map[chan *Message]*subscription
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -57,8 +62,19 @@ type Client struct {
 	wg        sync.WaitGroup
 
 	lastRecv atomic.Int64 // unix nanoseconds of the last message received
+	// previews counts running previews and pingAnswered records that the
+	// camera replies to pings: either one means silence is a fault.
+	previews     atomic.Int32
+	pingAnswered atomic.Bool
 
 	keepAliveOnce sync.Once
+}
+
+// subscription is the state readLoop keeps for one Subscribe channel.
+type subscription struct {
+	// gap is set while messages for this subscriber are being dropped.
+	// Only readLoop touches it.
+	gap bool
 }
 
 type ioReadWriteCloser interface {
@@ -113,7 +129,7 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		binaryMsgNums: make(map[uint16]struct{}),
 		binaryOrder:   make([]uint16, 0, 64),
 		pending:       make(map[pendingKey]chan *Message),
-		subs:          make(map[uint32]map[chan *Message]struct{}),
+		subs:          make(map[uint32]map[chan *Message]*subscription),
 		closed:        make(chan struct{}),
 	}
 
@@ -134,7 +150,14 @@ func (c *Client) readLoop() {
 	defer c.wg.Done()
 
 	var dropped int
+	var droppedMsgID uint32
 	var dropLogged time.Time
+
+	type target struct {
+		ch  chan *Message
+		sub *subscription
+	}
+	var targets []target
 
 	for {
 		msg, err := c.readMessage()
@@ -147,6 +170,11 @@ func (c *Client) readLoop() {
 
 		// Battery cameras ask whether the client is still there and end the
 		// session when nobody answers.
+		if msg.Header.MsgID == msgIDPing {
+			c.pingAnswered.Store(true)
+		}
+		// Only its requests are answered: a reply to the keep-alive this
+		// client sends over UDP comes back under the same id.
 		if msg.Header.MsgID == msgIDUDPKeepAlive && msg.Header.ResponseCode == 0 {
 			_ = c.writeRequest(request{
 				MsgID:        msgIDUDPKeepAlive,
@@ -171,21 +199,32 @@ func (c *Client) readLoop() {
 		}
 
 		c.subMu.RLock()
-		var subs []chan *Message
-		for ch := range c.subs[msg.Header.MsgID] {
-			subs = append(subs, ch)
+		targets = targets[:0]
+		for ch, sub := range c.subs[msg.Header.MsgID] {
+			targets = append(targets, target{ch, sub})
 		}
 		c.subMu.RUnlock()
-		for _, ch := range subs {
+		for _, t := range targets {
+			out := msg
+			if t.sub.gap {
+				// tell the subscriber that this message does not follow
+				// the one it got before
+				marked := *msg
+				marked.Gap = true
+				out = &marked
+			}
 			select {
-			case ch <- msg:
+			case t.ch <- out:
+				t.sub.gap = false
 			default:
+				t.sub.gap = true
 				dropped++
+				droppedMsgID = msg.Header.MsgID
 			}
 		}
 
 		if dropped > 0 && time.Since(dropLogged) > dropLogInterval {
-			c.logf("subscriber queue full, dropped %d messages (last msgID=%d)", dropped, msg.Header.MsgID)
+			c.logf("subscriber queue full, dropped %d messages (last msgID=%d)", dropped, droppedMsgID)
 			dropped = 0
 			dropLogged = time.Now()
 		}
@@ -293,7 +332,11 @@ func (c *Client) keepAliveLoop() {
 		case <-ticker.C:
 			// The reply only matters as traffic: a camera that answers with an
 			// error status, or keeps streaming without answering, is alive.
-			if idle := time.Since(time.Unix(0, c.lastRecv.Load())); idle > idleTimeout {
+			// With no preview running, a camera that does not answer pings
+			// has nothing to say, and silence proves nothing. A UID session
+			// then still ends through the silence limit of its transport.
+			expecting := c.previews.Load() > 0 || c.pingAnswered.Load()
+			if idle := time.Since(time.Unix(0, c.lastRecv.Load())); expecting && idle > idleTimeout {
 				c.shutdown(fmt.Errorf("no data from camera for %s", idle.Round(time.Second)))
 				return
 			}
@@ -313,9 +356,9 @@ func (c *Client) Subscribe(msgID uint32) (<-chan *Message, func()) {
 
 	c.subMu.Lock()
 	if c.subs[msgID] == nil {
-		c.subs[msgID] = make(map[chan *Message]struct{})
+		c.subs[msgID] = make(map[chan *Message]*subscription)
 	}
-	c.subs[msgID][ch] = struct{}{}
+	c.subs[msgID][ch] = &subscription{}
 	c.subMu.Unlock()
 
 	var once sync.Once
@@ -374,13 +417,21 @@ func (c *Client) StartPreview(ctx context.Context, channel uint8, stream Stream)
 		})
 	}
 
+	// the idle check starts counting from here, not from the last message
+	// of a session that so far had nothing to send
+	c.lastRecv.Store(time.Now().UnixNano())
+	c.previews.Add(1)
+
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
 		defer unsubscribe()
 		defer close(packets)
+		defer c.previews.Add(-1)
 
 		var parser MediaParser
+		var parseErrs int
+		var parseErrLogged time.Time
 		for {
 			select {
 			case <-c.closed:
@@ -388,7 +439,15 @@ func (c *Client) StartPreview(ctx context.Context, channel uint8, stream Stream)
 			case <-stop:
 				return
 			case msg := <-sub:
-				if msg == nil || !msg.Binary || len(msg.Payload) == 0 {
+				if msg == nil {
+					continue
+				}
+				if msg.Gap {
+					// Messages were dropped before this one, possibly the
+					// start of a packet whose rest is still to come.
+					parser.Gap()
+				}
+				if !msg.Binary || len(msg.Payload) == 0 {
 					continue
 				}
 
@@ -416,7 +475,12 @@ func (c *Client) StartPreview(ctx context.Context, channel uint8, stream Stream)
 				// connection.
 				parsed, err := parser.AppendMessage(msg.Payload, startsPacket)
 				if err != nil {
-					c.logf("bcmedia: %v", err)
+					parseErrs++
+					if time.Since(parseErrLogged) > dropLogInterval {
+						c.logf("bcmedia: %v (%d since the last report)", err, parseErrs)
+						parseErrs = 0
+						parseErrLogged = time.Now()
+					}
 				}
 
 				for _, packet := range parsed {

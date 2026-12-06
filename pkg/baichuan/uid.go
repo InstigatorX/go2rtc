@@ -324,6 +324,8 @@ func (s *uidSession) readLoop() {
 			if err := xml.Unmarshal(decrypted, &envelope); err != nil {
 				continue
 			}
+			// the camera's own heartbeats arrive here
+			lastHeard = time.Now()
 			if envelope.D2CDisc != nil && envelope.D2CDisc.CID == s.clientID && envelope.D2CDisc.DID == s.cameraID {
 				s.shutdown(fmt.Errorf("camera requested uid disconnect"))
 				return
@@ -336,8 +338,10 @@ func (s *uidSession) readLoop() {
 			lastHeard = time.Now()
 
 			s.sentMu.Lock()
-			// udpAckNone means the camera has received nothing yet. Reading
-			// it as a packet id would acknowledge everything ever sent.
+			// udpAckNone means the camera has no packet in order yet. Reading
+			// it as a packet id would acknowledge everything ever sent. The
+			// bitmap still counts: it then starts at packet 0 and names the
+			// packets the camera holds behind the gap.
 			if pkt.PacketID != udpAckNone {
 				for packetID := range s.sentPackets {
 					if int32(packetID-pkt.PacketID) <= 0 { //#nosec G115
@@ -416,13 +420,17 @@ func (s *uidSession) writeLoop() {
 			}
 			packetID := s.nextPacketID
 			s.nextPacketID++
-			s.sentMu.Unlock()
-
 			packet, err := marshalUDPPacket(udpDataPacket{
 				ConnectionID: s.cameraID,
 				PacketID:     packetID,
 				Payload:      chunk,
 			})
+			if err == nil {
+				// recorded before it is sent, so an ack that comes
+				// straight back finds it
+				s.sentPackets[packetID] = &udpSent{packet: packet, sentAt: time.Now()}
+			}
+			s.sentMu.Unlock()
 			if err != nil {
 				s.shutdown(err)
 				return
@@ -432,10 +440,6 @@ func (s *uidSession) writeLoop() {
 				s.shutdown(err)
 				return
 			}
-
-			s.sentMu.Lock()
-			s.sentPackets[packetID] = &udpSent{packet: packet, sentAt: time.Now()}
-			s.sentMu.Unlock()
 
 		case now := <-ticker.C:
 			var resend [][]byte
@@ -469,10 +473,9 @@ func (s *uidSession) writeLoop() {
 				s.shutdown(err)
 				return
 			}
-			if _, err := s.conn.WriteToUDP(packet, s.remoteAddr); err != nil {
-				s.shutdown(err)
-				return
-			}
+			// A lost ack is replaced by the next one 20 ms later, and a link
+			// that is really gone ends the session through the silence limit.
+			_, _ = s.conn.WriteToUDP(packet, s.remoteAddr)
 		}
 	}
 }

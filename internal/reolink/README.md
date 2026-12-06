@@ -112,7 +112,7 @@ If your camera's IP address changes frequently (dynamic DHCP) or if you want to 
 
 A host is treated as a UID when it is exactly 16 letters and digits, at least one of them a digit, with no port. Anything else, including IPv6 addresses and host names, is dialled over TCP; add the port (`:9000`) to force TCP for a host name that happens to look like a UID.
 
-The session ends, and the stream reconnects, when the camera has been silent for 15 seconds. A TCP connection is closed after 20 seconds of silence while a stream is running, or at any time once the camera has answered a ping.
+The session ends, and the stream reconnects, when the camera has been silent for 15 seconds. A TCP connection is closed after about 20 seconds of silence. Silence counts while a stream is running, and on a camera that answers pings also when none is.
 
 > [!NOTE]
 > This is a local-only feature. WAN/Remote P2P (connecting across firewalls when the camera is not on the same LAN) is not supported to ensure your IoT data is kept strictly inside your own private network.

@@ -75,8 +75,9 @@ type fakeCamera struct {
 	audio      string
 	audioDelay time.Duration
 	// gop is the distance between keyframes, 25 frames (half a second)
-	// when not set
-	gop int
+	// when not set; interval the time between frames, 20 ms when not set
+	gop      int
+	interval time.Duration
 
 	mu       sync.Mutex
 	requests []fakeRequest
@@ -313,13 +314,16 @@ func (f *fakeCamera) serve(conn net.Conn) {
 			}
 			stop = make(chan struct{})
 			go func(stop chan struct{}) {
-				tick := time.NewTicker(20 * time.Millisecond)
-				defer tick.Stop()
-				start := time.Now()
-				gop := f.gop
+				gop, interval := f.gop, f.interval
 				if gop == 0 {
 					gop = 25
 				}
+				if interval == 0 {
+					interval = 20 * time.Millisecond
+				}
+				tick := time.NewTicker(interval)
+				defer tick.Stop()
+				start := time.Now()
 				for n := 0; ; n++ {
 					select {
 					case <-stop:
@@ -593,11 +597,13 @@ func TestStartAfterDelayHasNoHole(t *testing.T) {
 	}
 }
 
-// A camera without audio at 50 frames a second fills the buffer before the
-// wait for audio is over. The frame that fills it must not get lost.
+// A camera without audio and with a high frame rate fills the buffer before
+// the wait for audio is over. The frame that fills it must not get lost, and
+// the few that arrive before Start must not void the burst.
 func TestProbeStopsWhenBufferIsFull(t *testing.T) {
 	cam := newFakeCamera(t)
 	cam.gop = 1 << 20
+	cam.interval = 10 * time.Millisecond // full after 0.4 s of the 1 s wait
 
 	c := dialFake(t, cam, "main")
 	if err := c.Probe(); err != nil {
@@ -639,18 +645,40 @@ func TestKnownAudioSourceWaitsPastFullBuffer(t *testing.T) {
 	expectUnbrokenVideo(t, video, 100)
 }
 
-// With video switched off there is no keyframe to start the wait for audio.
-func TestAudioOnlySourceDoesNotWaitLongForMissingAudio(t *testing.T) {
-	cam := newFakeCamera(t)
-	c := dialFake(t, cam, "main?video=0")
+// With video switched off there is no keyframe to start the wait for audio,
+// and no later connection that could find audio which came late: the wait
+// starts with the stream and is the long one.
+func TestAudioOnlySource(t *testing.T) {
+	t.Run("no audio", func(t *testing.T) {
+		cam := newFakeCamera(t)
+		c := dialFake(t, cam, "main?video=0")
 
-	start := time.Now()
-	if err := c.Probe(); err != nil {
-		t.Fatalf("Probe() error = %v", err)
-	}
-	if took := time.Since(start); took > 3*time.Second {
-		t.Fatalf("Probe() took %s without audio, want about %s", took.Round(100*time.Millisecond), probeAudioGrace)
-	}
+		start := time.Now()
+		if err := c.Probe(); err != nil {
+			t.Fatalf("Probe() error = %v", err)
+		}
+		if took := time.Since(start); took > probeAudioGraceKnown+3*time.Second {
+			t.Fatalf("Probe() took %s without audio, want about %s", took.Round(100*time.Millisecond), probeAudioGraceKnown)
+		}
+		if got := len(c.GetMedias()); got != 1 {
+			t.Fatalf("medias = %d, want only talkback", got)
+		}
+	})
+
+	t.Run("late audio", func(t *testing.T) {
+		cam := newFakeCamera(t)
+		cam.audio = "adts"
+		cam.audioDelay = 1500 * time.Millisecond
+
+		c := dialFake(t, cam, "main?video=0")
+		t.Cleanup(func() { audioSeen.Delete(c.audioKey()) })
+		if err := c.Probe(); err != nil {
+			t.Fatalf("Probe() error = %v", err)
+		}
+		if got := len(c.GetMedias()); got != 2 {
+			t.Fatalf("medias = %d, want audio and talkback", got)
+		}
+	})
 }
 
 func TestAudioWithAndWithoutADTSHeaders(t *testing.T) {
@@ -738,7 +766,7 @@ func TestLateAudioIsFoundOnTheNextConnection(t *testing.T) {
 	}
 }
 
-// Start hands out one burst, which may not outgrow the queue of a consumer
+// Start hands out one burst, which may not outgrow the queues of a consumer
 // and has to begin with a keyframe.
 func TestStartBurst(t *testing.T) {
 	frame := func(key bool, micros uint32) baichuan.MediaPacket {
@@ -746,37 +774,84 @@ func TestStartBurst(t *testing.T) {
 		if key {
 			kind = baichuan.MediaPacketIFrame
 		}
-		return baichuan.MediaPacket{Kind: kind, Data: make([]byte, 100), TimestampMicrosecs: micros}
+		return baichuan.MediaPacket{Kind: kind, Codec: "H264", Data: []byte{0, 0, 0, 1, 0x41, 1}, TimestampMicrosecs: micros, HasTimestamp: true}
 	}
-	audio := baichuan.MediaPacket{Kind: baichuan.MediaPacketAAC, Data: make([]byte, 10)}
+	aac := baichuan.MediaPacket{Kind: baichuan.MediaPacketAAC, Data: make([]byte, 10)}
+	// 512 samples, sent on as four packets of 160
+	adpcm := baichuan.MediaPacket{Kind: baichuan.MediaPacketADPCM, Data: make([]byte, 256)}
 
 	// two keyframes: the burst starts at the second
-	packets := []baichuan.MediaPacket{frame(true, 0), frame(false, 40_000), audio, frame(true, 80_000), audio, frame(false, 120_000)}
-	burst, span := startBurst(packets)
-	if len(burst) != 3 || burst[0].TimestampMicrosecs != 80_000 || span != 40*time.Millisecond {
-		t.Fatalf("startBurst() = %d packets from %d spanning %s, want 3 from 80000 spanning 40ms",
-			len(burst), burst[0].TimestampMicrosecs, span)
+	packets := []baichuan.MediaPacket{frame(true, 0), frame(false, 40_000), aac, frame(true, 80_000), aac, frame(false, 120_000)}
+	if burst := startBurst(packets); len(burst) != 3 || burst[0].TimestampMicrosecs != 80_000 {
+		t.Fatalf("startBurst() = %d packets, want the 3 from the second keyframe on", len(burst))
 	}
 
-	// the counter of the camera wraps
-	burst, span = startBurst([]baichuan.MediaPacket{frame(true, 0xFFFFFFFF-9_999), frame(false, 30_000)})
-	if len(burst) != 2 || span != 40*time.Millisecond {
-		t.Fatalf("across a wrap: %d packets spanning %s, want 2 spanning 40ms", len(burst), span)
-	}
-
-	// no keyframe, or more frames than a consumer queues: start with what comes next
-	if burst, _ := startBurst([]baichuan.MediaPacket{frame(false, 0), audio}); burst != nil {
+	// no keyframe: start with what comes next
+	if burst := startBurst([]baichuan.MediaPacket{frame(false, 0), aac}); burst != nil {
 		t.Fatalf("burst without a keyframe = %d packets, want none", len(burst))
 	}
+
+	// more video than a consumer queues
 	packets = []baichuan.MediaPacket{frame(true, 0)}
-	for i := 0; i < probeBufferFrames; i++ {
+	for len(packets) < startBurstFrames {
 		packets = append(packets, frame(false, 0))
 	}
-	if burst, _ := startBurst(packets); burst != nil {
-		t.Fatalf("burst of %d frames was handed out, want at most %d", len(burst), probeBufferFrames)
+	if burst := startBurst(packets); len(burst) != startBurstFrames {
+		t.Fatalf("burst of %d frames = %d packets, want all of them", startBurstFrames, len(burst))
 	}
-	if burst, _ := startBurst(packets[:probeBufferFrames]); len(burst) != probeBufferFrames {
-		t.Fatalf("burst of %d frames = %d packets, want all of them", probeBufferFrames, len(burst))
+	if burst := startBurst(append(packets, frame(false, 0))); burst != nil {
+		t.Fatalf("burst of %d frames was handed out, want at most %d", len(burst), startBurstFrames)
+	}
+
+	// more audio than a consumer queues
+	packets = []baichuan.MediaPacket{frame(true, 0)}
+	for i := 0; i < startBurstAudio/4; i++ {
+		packets = append(packets, adpcm)
+	}
+	if burst := startBurst(packets); len(burst) != len(packets) {
+		t.Fatalf("burst with %d adpcm blocks = %d packets, want all of them", startBurstAudio/4, len(burst))
+	}
+	if burst := startBurst(append(packets, adpcm)); burst != nil {
+		t.Fatalf("burst with %d adpcm blocks was handed out", len(packets))
+	}
+
+	// what Probe keeps leaves room for frames that arrive before Start
+	if probeBufferFrames >= startBurstFrames {
+		t.Fatalf("Probe keeps %d frames, a burst takes %d", probeBufferFrames, startBurstFrames)
+	}
+}
+
+// The burst goes out in an instant but covers a stretch of the stream. When
+// video stalls later, audio is timed by the wall clock, which therefore has to
+// stand where the video does, also when a frame in the burst was out of order.
+func TestReplaySetsWallClockToTheVideoTimeline(t *testing.T) {
+	frame := func(key bool, micros uint32) baichuan.MediaPacket {
+		kind := baichuan.MediaPacketPFrame
+		if key {
+			kind = baichuan.MediaPacketIFrame
+		}
+		return baichuan.MediaPacket{Kind: kind, Codec: "H264", Data: []byte{0, 0, 0, 1, 0x41, 1}, TimestampMicrosecs: micros, HasTimestamp: true}
+	}
+
+	for name, burst := range map[string][]baichuan.MediaPacket{
+		"in order":     {frame(true, 5_000_000), frame(false, 5_800_000), frame(false, 6_600_000)},
+		"out of order": {frame(true, 5_000_000), frame(false, 6_200_000), frame(false, 5_800_000), frame(false, 6_600_000)},
+	} {
+		c := &Client{videoEnabled: true}
+		var videoCount, audioCount int
+		c.replay(burst, &videoCount, &audioCount)
+
+		if got := time.Since(c.baseTime); got < 1600*time.Millisecond || got > 1900*time.Millisecond {
+			t.Errorf("%s: the wall clock stands at %s after a burst of 1.6s", name, got.Round(10*time.Millisecond))
+		}
+	}
+
+	// nothing replayed, nothing to set
+	c := &Client{videoEnabled: true}
+	var videoCount, audioCount int
+	c.replay(nil, &videoCount, &audioCount)
+	if !c.baseTime.IsZero() {
+		t.Error("an empty burst set the wall clock")
 	}
 }
 

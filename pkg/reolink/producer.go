@@ -32,11 +32,15 @@ const (
 	// reconnect comes up without it.
 	probeAudioGrace      = time.Second
 	probeAudioGraceKnown = 4 * time.Second
-	// probeBufferLimit and probeBufferFrames bound what Start hands out in
-	// one burst: what Probe kept, and what has arrived since. The burst has
-	// to fit the queue of a consumer (64 frames).
+	// probeBufferLimit and probeBufferFrames bound what Probe keeps for Start.
 	probeBufferLimit  = 32 << 20
-	probeBufferFrames = 48
+	probeBufferFrames = 40
+	// startBurstFrames and startBurstAudio bound what Start hands out in one
+	// burst: what Probe kept, and what has arrived since. It has to fit the
+	// queues of a consumer, 64 video frames and 128 audio packets. Probe
+	// stops well short of that, so that a few frames more do not void it.
+	startBurstFrames = 56
+	startBurstAudio  = 96
 )
 
 func (c *Client) Probe() error {
@@ -119,9 +123,11 @@ func (c *Client) probeCodecs(reader *baichuan.MediaReader) (vcodec, acodec *core
 	var audioGrace <-chan time.Time
 	timeout := time.After(probeTimeout)
 
+	// A source without video gets the longer wait as well: nothing is
+	// replayed that could grow stale, and audio is all it is there for.
 	grace := probeAudioGrace
 	_, audioKnown := audioSeen.Load(c.audioKey())
-	if audioKnown {
+	if audioKnown || !c.videoEnabled {
 		grace = probeAudioGraceKnown
 	}
 
@@ -218,10 +224,9 @@ func (c *Client) dropProbeBuffer() {
 
 // startBurst returns what Start hands out at once: the packets Probe kept and
 // those that have queued up since, from the latest keyframe on. When that is
-// more video than a consumer's queue takes, or holds no keyframe, nothing is
-// handed out and the stream begins with what arrives next. The second result
-// is the time the burst spans.
-func startBurst(packets []baichuan.MediaPacket) ([]baichuan.MediaPacket, time.Duration) {
+// more than the queues of a consumer take, or holds no keyframe, nothing is
+// handed out and the stream begins with what arrives next.
+func startBurst(packets []baichuan.MediaPacket) []baichuan.MediaPacket {
 	start := -1
 	for i, packet := range packets {
 		if packet.Kind == baichuan.MediaPacketIFrame {
@@ -229,29 +234,38 @@ func startBurst(packets []baichuan.MediaPacket) ([]baichuan.MediaPacket, time.Du
 		}
 	}
 	if start < 0 {
-		return nil, 0
+		return nil
 	}
 	packets = packets[start:]
 
-	var frames, size int
-	last := packets[0]
+	var frames, audio int
 	for _, packet := range packets {
-		size += len(packet.Data)
-		if isVideo(packet) {
+		switch packet.Kind {
+		case baichuan.MediaPacketIFrame, baichuan.MediaPacketPFrame:
 			frames++
-			last = packet
+		case baichuan.MediaPacketAAC:
+			audio++
+		case baichuan.MediaPacketADPCM:
+			// two samples to the byte, sent on in packets of 160
+			audio += len(packet.Data)*2/160 + 1
 		}
 	}
-	if frames > probeBufferFrames || size > probeBufferLimit {
-		return nil, 0
+	if frames > startBurstFrames || audio > startBurstAudio {
+		return nil
 	}
+	return packets
+}
 
-	// the difference of two 32-bit microsecond counters, so a wrap is fine
-	span := time.Duration(last.TimestampMicrosecs-packets[0].TimestampMicrosecs) * time.Microsecond
-	if span > probeTimeout {
-		span = 0 // the camera's clock jumped
+// replay hands out the burst a stream starts with.
+func (c *Client) replay(burst []baichuan.MediaPacket, videoCount, audioCount *int) {
+	for _, packet := range burst {
+		c.processPacket(packet, videoCount, audioCount)
 	}
-	return packets, span
+	if *videoCount > 0 {
+		// The burst went out in an instant but covers a stretch of the
+		// stream. The wall clock has to stand where its last frame does.
+		c.baseTime = time.Now().Add(-time.Duration(c.lastVideoUS) * time.Microsecond)
+	}
 }
 
 // probeVideoCodec builds the codec from a keyframe. It returns nil for a
@@ -420,15 +434,7 @@ backlog:
 		pending = nil // audio that is already old helps nobody
 	}
 
-	burst, span := startBurst(pending)
-	for _, packet := range burst {
-		c.processPacket(packet, &videoCount, &audioCount)
-	}
-	if c.baseSet {
-		// The burst went out in an instant but covers this much of the
-		// stream: its first frame is that old by now.
-		c.baseTime = c.baseTime.Add(-span)
-	}
+	c.replay(startBurst(pending), &videoCount, &audioCount)
 
 	for {
 		packet, ok := <-reader.Packets

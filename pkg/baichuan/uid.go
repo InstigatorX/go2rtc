@@ -43,6 +43,10 @@ type uidSession struct {
 }
 
 // udpSent is a data packet the camera has not acknowledged yet.
+// udpSilenceLimit ends a session the camera has sent nothing on. A variable
+// only so that tests can shorten it.
+var udpSilenceLimit = 15 * time.Second
+
 type udpSent struct {
 	packet []byte
 	sentAt time.Time
@@ -56,8 +60,6 @@ const (
 	udpAckInterval       = 20 * time.Millisecond
 	udpResendInterval    = 500 * time.Millisecond
 	udpHeartbeatInterval = time.Second
-	// udpSilenceLimit ends a session the camera has sent nothing on.
-	udpSilenceLimit = 15 * time.Second
 	// udpReadBuffer is larger than any datagram, so a camera that reads the
 	// MTU as payload size rather than packet size is not truncated.
 	udpReadBuffer = 65536

@@ -89,6 +89,7 @@ func TestSubscriberIsToldAboutDroppedMessages(t *testing.T) {
 	// client has read it, so every message but the last has been handled.
 	const overflow = 5
 	total := cap(sub) + overflow
+	_ = camera.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	for i := 0; i < total; i++ {
 		if _, err := camera.Write(cameraMessage(msgIDVideo, uint16(i), 200)); err != nil {
 			t.Fatal(err)
@@ -202,5 +203,26 @@ func TestCameraThatAnsweredPingsAndWentSilentClosesConnection(t *testing.T) {
 
 	if !closedWithin(c, 20*idleTimeout) {
 		t.Fatal("connection stayed open although the camera stopped answering pings")
+	}
+}
+
+// The first ping does not wait for the interval: its answer is what arms the
+// idle check on a connection without a preview.
+func TestFirstPingIsSentAtOnce(t *testing.T) {
+	old := pingInterval
+	pingInterval = time.Hour
+	t.Cleanup(func() { pingInterval = old })
+
+	c, camera := newPipeClient(t)
+	c.wg.Add(1)
+	go c.keepAliveLoop()
+
+	_ = camera.SetReadDeadline(time.Now().Add(5 * time.Second))
+	header := make([]byte, 24)
+	if _, err := io.ReadFull(camera, header); err != nil {
+		t.Fatalf("no ping from the client: %v", err)
+	}
+	if msgID := binary.LittleEndian.Uint32(header[4:]); msgID != msgIDPing {
+		t.Fatalf("first message = %d, want the ping (%d)", msgID, msgIDPing)
 	}
 }

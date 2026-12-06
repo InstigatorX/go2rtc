@@ -328,3 +328,72 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// Only the camera's heartbeat for this session shows that it is alive. A
+// camera that has restarted still answers from the same address, with packets
+// that name another session or none.
+func TestUIDSessionSilenceLimit(t *testing.T) {
+	old := udpSilenceLimit
+	udpSilenceLimit = 700 * time.Millisecond
+	t.Cleanup(func() { udpSilenceLimit = old })
+
+	for name, tc := range map[string]struct {
+		envelope func(s *uidSession) udpP2PEnvelope
+		alive    bool
+	}{
+		"heartbeat of this session": {
+			envelope: func(s *uidSession) udpP2PEnvelope {
+				return udpP2PEnvelope{D2CHB: &udpDisconnect{CID: s.clientID, DID: s.cameraID}}
+			},
+			alive: true,
+		},
+		"heartbeat of another session": {
+			envelope: func(s *uidSession) udpP2PEnvelope {
+				return udpP2PEnvelope{D2CHB: &udpDisconnect{CID: s.clientID + 1, DID: s.cameraID}}
+			},
+		},
+		"connect reply": {
+			envelope: func(s *uidSession) udpP2PEnvelope {
+				return udpP2PEnvelope{D2CCR: &udpD2CCR{CID: s.clientID, DID: s.cameraID}}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			camera, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer camera.Close()
+
+			s := newTestSession(t, camera.LocalAddr().(*net.UDPAddr))
+			defer s.Close()
+
+			body, err := marshalUDPXML(tc.envelope(s))
+			if err != nil {
+				t.Fatal(err)
+			}
+			packet, err := marshalUDPPacket(udpDiscoveryPacket{TID: 77, Payload: UDPXOR(77, body)})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			closed := func() bool {
+				select {
+				case <-s.closeCh:
+					return true
+				default:
+					return false
+				}
+			}
+
+			// three times the limit, with a packet every 50 ms
+			for i := 0; i < 42 && !closed(); i++ {
+				_, _ = camera.WriteToUDP(packet, s.conn.LocalAddr().(*net.UDPAddr))
+				time.Sleep(50 * time.Millisecond)
+			}
+			if closed() == tc.alive {
+				t.Fatalf("session closed = %v, want %v", closed(), !tc.alive)
+			}
+		})
+	}
+}

@@ -40,8 +40,13 @@ type MediaParser struct {
 	after bool
 	pad   int
 	// lost is set after undecodable bytes: everything is dropped until a
-	// message begins with a packet or holds the start of a video frame.
+	// message begins with a packet or, for a camera that packs packets,
+	// holds the start of a video frame.
 	lost bool
+	// aligned is set while buf begins where a message began. A packet found
+	// anywhere else shows that this camera packs packets back to back.
+	aligned bool
+	packed  bool
 }
 
 // Append adds bytes to the parser and returns every complete media packet found.
@@ -74,25 +79,39 @@ func (p *MediaParser) AppendMessage(data []byte, startsPacket bool) ([]MediaPack
 		p.reset()
 	}
 
+	var trimmed bool
 	if p.lost {
 		if !beginsPacket {
 			// Cameras that pack packets back to back start them anywhere
-			// in a message, so look for the next video frame inside.
+			// in a message, so look for the next video frame inside. Not
+			// for the others: the filler they leave behind a packet is
+			// old buffer content, which may hold the header of an old
+			// frame.
+			if !p.packed {
+				return nil, nil
+			}
 			start := findVideoFrame(data)
 			if start < 0 {
 				return nil, nil
 			}
-			data = data[start:]
+			data, trimmed = data[start:], start > 0
 		}
 		p.reset()
 	}
 
+	if len(p.buf) == 0 {
+		p.aligned = !trimmed
+	}
 	p.buf = append(p.buf, data...)
 
 	var out []MediaPacket
 	for {
+		held := len(p.buf)
 		if p.skipPadding() {
 			return out, dropErr // need more bytes to tell padding from a packet
+		}
+		if len(p.buf) != held {
+			p.aligned = false
 		}
 
 		packet, consumed, pad, ok, err := parseMediaPacket(p.buf)
@@ -112,7 +131,11 @@ func (p *MediaParser) AppendMessage(data []byte, startsPacket bool) ([]MediaPack
 			return out, dropErr
 		}
 
+		if !p.aligned {
+			p.packed = true
+		}
 		p.buf = p.buf[consumed:]
+		p.aligned = false
 		p.after, p.pad = true, pad
 		if len(p.buf) == 0 {
 			p.buf = nil // let the backing array of a finished frame go
@@ -168,7 +191,8 @@ func (p *MediaParser) skipPadding() (needMore bool) {
 
 // findVideoFrame returns where the header of a video frame begins in data, or
 // -1. Magic and codec name together are eight fixed bytes, enough not to be
-// found in the middle of a picture by accident.
+// found in the middle of a picture by accident. Filler is another matter, see
+// AppendMessage.
 func findVideoFrame(data []byte) int {
 	for from := 0; ; {
 		i := bytes.Index(data[from:], []byte("dcH26"))

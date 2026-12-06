@@ -383,7 +383,11 @@ func TestMediaParserResyncsInsideMessage(t *testing.T) {
 	}
 	size := len(frame(1))
 
+	// two packets in one message show the parser how this camera works
 	var parser MediaParser
+	if packets, err := parser.AppendMessage(append(frame(8), frame(9)...), false); err != nil || len(packets) != 2 {
+		t.Fatalf("packed message = (%d packets, %v), want (2, nil)", len(packets), err)
+	}
 	parser.Gap()
 
 	// the first message starts in the middle of frame 1
@@ -399,5 +403,32 @@ func TestMediaParserResyncsInsideMessage(t *testing.T) {
 	}
 	if !bytes.Equal(got, []byte{2, 3, 4, 5, 6}) {
 		t.Fatalf("frames after the loss = %v, want 2 to 6", got)
+	}
+}
+
+// Cameras that start every packet in its own message leave old buffer content
+// behind it, which can hold the header of an old frame. After a loss the
+// parser must not take that for the stream.
+func TestMediaParserIgnoresFrameHeaderInFiller(t *testing.T) {
+	stale := testVideoPacket(false, nil, []byte{0, 0, 0, 1, 0x41, 0xEE, 0xEE, 0xEE})
+	filler := append(bytes.Repeat([]byte{0xAA}, 16), stale...)
+	big := testVideoPacket(true, make([]byte, 8), bytes.Repeat([]byte{0x65}, 300))
+	next := testVideoPacket(false, nil, []byte{0, 0, 0, 1, 0x41, 1, 2, 3})
+
+	var parser MediaParser
+	if packets, err := parser.AppendMessage(append(append([]byte(nil), next...), filler...), true); err != nil || len(packets) != 1 {
+		t.Fatalf("packet with filler = (%d packets, %v), want (1, nil)", len(packets), err)
+	}
+
+	// the start of the big frame is lost; its last message ends in filler
+	parser.Gap()
+	tail := append(append([]byte(nil), big[200:]...), filler...)
+	if packets, err := parser.AppendMessage(tail, false); err != nil || len(packets) != 0 {
+		t.Fatalf("message with a frame header in its filler = (%d packets, %v), want (0, nil)", len(packets), err)
+	}
+
+	packets, err := parser.AppendMessage(next, true)
+	if err != nil || len(packets) != 1 || !bytes.Equal(packets[0].Data, next[24:]) {
+		t.Fatalf("packet after the loss = (%+v, %v), want the intact P frame", packets, err)
 	}
 }

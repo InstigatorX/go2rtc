@@ -63,11 +63,10 @@ type Client struct {
 	send int
 
 	// probeBuf holds what Probe read from the keyframe on, for Start to
-	// replay; probeBufAt is when that keyframe arrived
+	// replay
 	probeBuf       []baichuan.MediaPacket
 	probeBufBytes  int
 	probeBufFrames int
-	probeBufAt     time.Time
 	// rawAAC is set when the camera sends AAC frames without ADTS headers
 	rawAAC bool
 	// noAudioMedia is set when Probe found no audio although it was wanted

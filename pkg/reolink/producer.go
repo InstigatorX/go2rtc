@@ -32,9 +32,9 @@ const (
 	// reconnect comes up without it.
 	probeAudioGrace      = time.Second
 	probeAudioGraceKnown = 4 * time.Second
-	// probeBufferLimit and probeBufferFrames bound what Probe keeps for Start
-	// to replay. Start hands the frames out in one burst, which has to fit
-	// the queue of a consumer (64 frames).
+	// probeBufferLimit and probeBufferFrames bound what Start hands out in
+	// one burst: what Probe kept, and what has arrived since. The burst has
+	// to fit the queue of a consumer (64 frames).
 	probeBufferLimit  = 32 << 20
 	probeBufferFrames = 48
 )
@@ -59,7 +59,7 @@ func (c *Client) Probe() error {
 			return err
 		}
 
-		if c.videoEnabled && c.audioEnabled {
+		if c.audioEnabled {
 			if acodec != nil {
 				audioSeen.Store(c.audioKey(), struct{}{})
 			} else {
@@ -111,18 +111,23 @@ func (c *Client) Probe() error {
 	return nil
 }
 
-// probeCodecs reads the stream until the codecs are known. Everything from the
-// keyframe that supplied the video codec onwards is kept in probeBuf, so the
-// stream Start hands out begins at that keyframe without a hole after it.
+// probeCodecs reads the stream until the codecs are known. What follows the
+// latest keyframe is kept in probeBuf, so the stream Start hands out begins at
+// a keyframe without a hole after it.
 func (c *Client) probeCodecs(reader *baichuan.MediaReader) (vcodec, acodec *core.Codec, err error) {
 	var iframeTries int
 	var audioGrace <-chan time.Time
 	timeout := time.After(probeTimeout)
 
 	grace := probeAudioGrace
-	if _, ok := audioSeen.Load(c.audioKey()); ok {
+	_, audioKnown := audioSeen.Load(c.audioKey())
+	if audioKnown {
 		grace = probeAudioGraceKnown
 	}
+
+	// skipping is set after the buffer overflowed: nothing is kept until
+	// the next keyframe
+	var skipping bool
 
 	for (c.videoEnabled && vcodec == nil) || (c.audioEnabled && acodec == nil) {
 		select {
@@ -134,7 +139,7 @@ func (c *Client) probeCodecs(reader *baichuan.MediaReader) (vcodec, acodec *core
 			return vcodec, acodec, nil
 
 		case <-audioGrace:
-			c.logDebug("no audio within %s of the keyframe, proceeding without it", grace)
+			c.logDebug("no audio within %s, proceeding without it", grace)
 			return vcodec, acodec, nil
 
 		case packet, ok := <-reader.Packets:
@@ -150,57 +155,103 @@ func (c *Client) probeCodecs(reader *baichuan.MediaReader) (vcodec, acodec *core
 				c.logDebug("probe got iframe codec=%s len=%d tries=%d", packet.Codec, len(packet.Data), iframeTries)
 				iframeTries++
 				vcodec = c.probeVideoCodec(packet, iframeTries >= 3)
-				if vcodec == nil {
-					continue
-				}
-				c.dropProbeBuffer()
-				c.keepForStart(packet)
-				if c.audioEnabled && acodec == nil {
-					audioGrace = time.After(grace)
-				}
-				continue
 
 			case packet.Kind == baichuan.MediaPacketIFrame && vcodec != nil:
 				// Still waiting for audio. This keyframe is the better place
 				// to start: less to replay, and closer to live.
 				c.dropProbeBuffer()
+				skipping = false
 
 			case (packet.Kind == baichuan.MediaPacketAAC || packet.Kind == baichuan.MediaPacketADPCM) && c.audioEnabled && acodec == nil:
 				acodec = c.probeAudioCodec(packet)
 			}
 
-			if vcodec != nil && !c.keepForStart(packet) {
-				// Whatever comes next would leave a hole behind the buffer.
+			// The wait for audio starts once the stream is there: with the
+			// keyframe, or with the first packet when video is not wanted.
+			if audioGrace == nil && c.audioEnabled && acodec == nil && (vcodec != nil || !c.videoEnabled) {
+				audioGrace = time.After(grace)
+			}
+
+			if vcodec == nil || skipping {
+				continue
+			}
+			c.keepForStart(packet)
+			if !c.probeBufferFull() {
+				continue
+			}
+			if !audioKnown {
+				// Another frame would not fit the burst. A camera that
+				// has not sent audio by now is unlikely to have any.
 				c.logDebug("probe buffer full, proceeding with available codecs")
 				return vcodec, acodec, nil
 			}
+			// This source has audio, and losing the track is worse than a
+			// stream that begins between two keyframes: go on waiting.
+			c.dropProbeBuffer()
+			skipping = true
 		}
 	}
 
 	return vcodec, acodec, nil
 }
 
-// keepForStart saves a packet read during Probe for Start to replay. It
-// reports false when the buffer cannot take it.
-func (c *Client) keepForStart(packet baichuan.MediaPacket) bool {
-	video := packet.Kind == baichuan.MediaPacketIFrame || packet.Kind == baichuan.MediaPacketPFrame
-	if c.probeBufBytes+len(packet.Data) > probeBufferLimit || (video && c.probeBufFrames >= probeBufferFrames) {
-		return false
-	}
-	if len(c.probeBuf) == 0 {
-		c.probeBufAt = time.Now()
-	}
+func isVideo(packet baichuan.MediaPacket) bool {
+	return packet.Kind == baichuan.MediaPacketIFrame || packet.Kind == baichuan.MediaPacketPFrame
+}
+
+// keepForStart saves a packet read during Probe for Start to replay.
+func (c *Client) keepForStart(packet baichuan.MediaPacket) {
 	c.probeBuf = append(c.probeBuf, packet)
 	c.probeBufBytes += len(packet.Data)
-	if video {
+	if isVideo(packet) {
 		c.probeBufFrames++
 	}
-	return true
+}
+
+func (c *Client) probeBufferFull() bool {
+	return c.probeBufFrames >= probeBufferFrames || c.probeBufBytes >= probeBufferLimit
 }
 
 func (c *Client) dropProbeBuffer() {
 	c.probeBuf, c.probeBufBytes, c.probeBufFrames = nil, 0, 0
-	c.probeBufAt = time.Time{}
+}
+
+// startBurst returns what Start hands out at once: the packets Probe kept and
+// those that have queued up since, from the latest keyframe on. When that is
+// more video than a consumer's queue takes, or holds no keyframe, nothing is
+// handed out and the stream begins with what arrives next. The second result
+// is the time the burst spans.
+func startBurst(packets []baichuan.MediaPacket) ([]baichuan.MediaPacket, time.Duration) {
+	start := -1
+	for i, packet := range packets {
+		if packet.Kind == baichuan.MediaPacketIFrame {
+			start = i
+		}
+	}
+	if start < 0 {
+		return nil, 0
+	}
+	packets = packets[start:]
+
+	var frames, size int
+	last := packets[0]
+	for _, packet := range packets {
+		size += len(packet.Data)
+		if isVideo(packet) {
+			frames++
+			last = packet
+		}
+	}
+	if frames > probeBufferFrames || size > probeBufferLimit {
+		return nil, 0
+	}
+
+	// the difference of two 32-bit microsecond counters, so a wrap is fine
+	span := time.Duration(last.TimestampMicrosecs-packets[0].TimestampMicrosecs) * time.Microsecond
+	if span > probeTimeout {
+		span = 0 // the camera's clock jumped
+	}
+	return packets, span
 }
 
 // probeVideoCodec builds the codec from a keyframe. It returns nil for a
@@ -349,11 +400,35 @@ func (c *Client) Start() error {
 
 	var videoCount, audioCount int
 
-	// replay what Probe read, starting at the keyframe it took the codec from
-	for _, packet := range c.probeBuf {
+	// What Probe kept and what has queued up since then, when other sources
+	// of the stream took their time to connect, go out in one burst.
+	pending := c.probeBuf
+	c.dropProbeBuffer()
+backlog:
+	for {
+		select {
+		case packet, ok := <-reader.Packets:
+			if !ok {
+				return c.disconnectErr()
+			}
+			pending = append(pending, packet)
+		default:
+			break backlog
+		}
+	}
+	if !c.videoEnabled {
+		pending = nil // audio that is already old helps nobody
+	}
+
+	burst, span := startBurst(pending)
+	for _, packet := range burst {
 		c.processPacket(packet, &videoCount, &audioCount)
 	}
-	c.dropProbeBuffer()
+	if c.baseSet {
+		// The burst went out in an instant but covers this much of the
+		// stream: its first frame is that old by now.
+		c.baseTime = c.baseTime.Add(-span)
+	}
 
 	for {
 		packet, ok := <-reader.Packets
@@ -427,11 +502,6 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 		if !c.baseSet {
 			c.baseTicks = continuousUS
 			c.baseTime = time.Now()
-			if !c.probeBufAt.IsZero() {
-				// replayed from Probe: the stream began when this frame
-				// arrived, not now
-				c.baseTime = c.probeBufAt
-			}
 			c.baseSet = true
 		} else if c.baseTicks == 0 {
 			// Audio started first. Initialize baseTicks based on elapsed time.

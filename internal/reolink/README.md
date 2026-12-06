@@ -7,7 +7,7 @@ Reolink proprietary camera protocol (Baichuan XML/ONVIF) with native **two-way a
 - **Zero configuration required**: Auto-discovers and negotiates the camera's two-way audio talk profiles directly.
 - **Ultra-low latency**: Low-overhead native Baichuan TCP connections for optimal live view.
 - **Out-of-order B-frame preservation**: Corrects timestamps dynamically on the fly to eliminate compression artifacts and trails.
-- **Automated Resource Management**: Automatically disconnects from the camera after 30 seconds of client inactivity to save camera CPU and system bandwidth.
+- **Automated Resource Management**: Automatically disconnects from the camera when the last client leaves, to save camera CPU and system bandwidth.
 
 ## Configuration
 
@@ -100,7 +100,7 @@ If the RTSP source offers a backchannel of its own, as Reolink doorbells do, it 
 
 ## Idle Connection Management
 
-By default, `go2rtc` only dials and connects to your Reolink cameras when a client is actively watching. When the last client closes the stream, `go2rtc` waits 30 seconds (idle timeout) and then completely tears down the TCP connection to the camera, freeing up all of the camera's internal sockets and CPU resources.
+By default, `go2rtc` only dials and connects to your Reolink cameras when a client is actively watching. When the last client closes the stream, `go2rtc` completely tears down the TCP connection to the camera, freeing up all of the camera's internal sockets and CPU resources.
 
 ## Local P2P/UID Connections
 
@@ -112,7 +112,7 @@ If your camera's IP address changes frequently (dynamic DHCP) or if you want to 
 
 A host is treated as a UID when it is exactly 16 letters and digits, at least one of them a digit, with no port. Anything else, including IPv6 addresses and host names, is dialled over TCP; add the port (`:9000`) to force TCP for a host name that happens to look like a UID.
 
-The session ends, and the stream reconnects, when the camera has been silent for 15 seconds. A TCP connection is given 20 seconds while a stream is running.
+The session ends, and the stream reconnects, when the camera has been silent for 15 seconds. A TCP connection is closed after 20 seconds of silence while a stream is running, or at any time once the camera has answered a ping.
 
 > [!NOTE]
 > This is a local-only feature. WAN/Remote P2P (connecting across firewalls when the camera is not on the same LAN) is not supported to ensure your IoT data is kept strictly inside your own private network.

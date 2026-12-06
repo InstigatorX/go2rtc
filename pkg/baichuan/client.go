@@ -61,7 +61,11 @@ type Client struct {
 	closeErr  closeState
 	wg        sync.WaitGroup
 
-	lastRecv atomic.Int64 // unix nanoseconds of the last message received
+	// lastRecv is when the last message arrived, as time since created. A
+	// duration, so a step of the wall clock neither closes the connection
+	// nor hides its silence.
+	created  time.Time
+	lastRecv atomic.Int64
 	// previews counts running previews and pingAnswered records that the
 	// camera replies to pings: either one means silence is a fault.
 	previews     atomic.Int32
@@ -133,7 +137,8 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		closed:        make(chan struct{}),
 	}
 
-	client.lastRecv.Store(time.Now().UnixNano())
+	client.created = time.Now()
+	client.touch()
 
 	client.wg.Add(1)
 	go client.readLoop()
@@ -166,13 +171,13 @@ func (c *Client) readLoop() {
 			return
 		}
 
-		c.lastRecv.Store(time.Now().UnixNano())
+		c.touch()
 
-		// Battery cameras ask whether the client is still there and end the
-		// session when nobody answers.
 		if msg.Header.MsgID == msgIDPing {
 			c.pingAnswered.Store(true)
 		}
+		// Battery cameras ask whether the client is still there and end the
+		// session when nobody answers.
 		// Only its requests are answered: a reply to the keep-alive this
 		// client sends over UDP comes back under the same id.
 		if msg.Header.MsgID == msgIDUDPKeepAlive && msg.Header.ResponseCode == 0 {
@@ -222,6 +227,8 @@ func (c *Client) readLoop() {
 				droppedMsgID = msg.Header.MsgID
 			}
 		}
+		// or the queue of a subscriber that left stays reachable from here
+		clear(targets)
 
 		if dropped > 0 && time.Since(dropLogged) > dropLogInterval {
 			c.logf("subscriber queue full, dropped %d messages (last msgID=%d)", dropped, droppedMsgID)
@@ -328,26 +335,40 @@ func (c *Client) keepAliveLoop() {
 	defer ticker.Stop()
 
 	for {
+		// The first one goes out at once: its answer is what tells that
+		// this camera answers pings at all.
+		_ = c.sendNoReply(request{
+			MsgID: msgID,
+			Class: classModernWithOffset,
+		})
+
 		select {
 		case <-ticker.C:
 			// The reply only matters as traffic: a camera that answers with an
 			// error status, or keeps streaming without answering, is alive.
 			// With no preview running, a camera that does not answer pings
-			// has nothing to say, and silence proves nothing. A UID session
-			// then still ends through the silence limit of its transport.
+			// has nothing to say, and silence proves nothing. Such a TCP
+			// connection ends when the system gives up resending the pings;
+			// a UID session through the silence limit of its transport.
 			expecting := c.previews.Load() > 0 || c.pingAnswered.Load()
-			if idle := time.Since(time.Unix(0, c.lastRecv.Load())); expecting && idle > idleTimeout {
+			if idle := c.idle(); expecting && idle > idleTimeout {
 				c.shutdown(fmt.Errorf("no data from camera for %s", idle.Round(time.Second)))
 				return
 			}
-			_ = c.sendNoReply(request{
-				MsgID: msgID,
-				Class: classModernWithOffset,
-			})
 		case <-c.closed:
 			return
 		}
 	}
+}
+
+// touch records that the camera sent something just now.
+func (c *Client) touch() {
+	c.lastRecv.Store(int64(time.Since(c.created)))
+}
+
+// idle is how long the camera has sent nothing.
+func (c *Client) idle() time.Duration {
+	return time.Since(c.created) - time.Duration(c.lastRecv.Load())
 }
 
 // Subscribe attaches a best-effort fanout listener for a given msg_id.
@@ -419,7 +440,7 @@ func (c *Client) StartPreview(ctx context.Context, channel uint8, stream Stream)
 
 	// the idle check starts counting from here, not from the last message
 	// of a session that so far had nothing to send
-	c.lastRecv.Store(time.Now().UnixNano())
+	c.touch()
 	c.previews.Add(1)
 
 	c.wg.Add(1)

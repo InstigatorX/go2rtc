@@ -60,6 +60,7 @@ type udpP2PEnvelope struct {
 	D2CCR   *udpD2CCR      `xml:"D2C_C_R,omitempty"`
 	C2DDisc *udpDisconnect `xml:"C2D_DISC,omitempty"`
 	C2DHB   *udpDisconnect `xml:"C2D_HB,omitempty"`
+	D2CHB   *udpDisconnect `xml:"D2C_HB,omitempty"`
 	D2CDisc *udpDisconnect `xml:"D2C_DISC,omitempty"`
 }
 
@@ -116,7 +117,7 @@ func marshalUDPPacket(packet udpPacket) ([]byte, error) {
 		binary.LittleEndian.PutUint32(buf[8:12], 0)
 		// group id: 0, except that "nothing received yet" sets it like
 		// the packet id
-		if pkt.PacketID == udpAckNone {
+		if pkt.PacketID == udpAckNone && len(pkt.Payload) == 0 {
 			binary.LittleEndian.PutUint32(buf[12:16], udpAckNone)
 		}
 		binary.LittleEndian.PutUint32(buf[16:20], pkt.PacketID)

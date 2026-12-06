@@ -349,7 +349,8 @@ func TestMediaParserShortFillerBeforeUnflaggedPacket(t *testing.T) {
 // not complete the packet that was being read before the loss.
 func TestMediaParserGap(t *testing.T) {
 	keyframe := testVideoPacket(true, make([]byte, 8), bytes.Repeat([]byte{0x65}, 300))
-	lostStart := testVideoPacket(false, nil, bytes.Repeat([]byte{0x41}, 300))
+	// long enough that its tail would complete the keyframe
+	lostStart := testVideoPacket(false, nil, bytes.Repeat([]byte{0x41}, 400))
 	next := testVideoPacket(false, nil, []byte{0, 0, 0, 1, 0x41, 9, 9, 9})
 
 	var parser MediaParser
@@ -366,5 +367,37 @@ func TestMediaParserGap(t *testing.T) {
 	packets, err := parser.AppendMessage(next, true)
 	if err != nil || len(packets) != 1 || !bytes.Equal(packets[0].Data, next[24:]) {
 		t.Fatalf("packet after the gap = (%+v, %v), want the intact P frame", packets, err)
+	}
+}
+
+// Cameras that pack packets back to back begin them anywhere in a message.
+// After a loss the stream has to come back at the next video frame, wherever
+// in a message it starts.
+func TestMediaParserResyncsInsideMessage(t *testing.T) {
+	frame := func(n byte) []byte {
+		return padTo8(testVideoPacket(false, nil, []byte{0, 0, 0, 1, 0x41, n, n, n, n}), 0)
+	}
+	var stream []byte
+	for n := byte(1); n <= 6; n++ {
+		stream = append(stream, frame(n)...)
+	}
+	size := len(frame(1))
+
+	var parser MediaParser
+	parser.Gap()
+
+	// the first message starts in the middle of frame 1
+	var got []byte
+	for _, message := range [][]byte{stream[10 : 2*size+7], stream[2*size+7 : 4*size+3], stream[4*size+3:]} {
+		packets, err := parser.AppendMessage(message, false)
+		if err != nil {
+			t.Fatalf("AppendMessage() error = %v", err)
+		}
+		for _, packet := range packets {
+			got = append(got, packet.Data[5])
+		}
+	}
+	if !bytes.Equal(got, []byte{2, 3, 4, 5, 6}) {
+		t.Fatalf("frames after the loss = %v, want 2 to 6", got)
 	}
 }

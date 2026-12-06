@@ -1,6 +1,7 @@
 package baichuan
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"time"
@@ -38,8 +39,8 @@ type MediaParser struct {
 	// that packet to 8 bytes.
 	after bool
 	pad   int
-	// lost is set after undecodable bytes: everything is dropped until the
-	// next message that begins with a packet.
+	// lost is set after undecodable bytes: everything is dropped until a
+	// message begins with a packet or holds the start of a video frame.
 	lost bool
 }
 
@@ -75,7 +76,13 @@ func (p *MediaParser) AppendMessage(data []byte, startsPacket bool) ([]MediaPack
 
 	if p.lost {
 		if !beginsPacket {
-			return nil, nil
+			// Cameras that pack packets back to back start them anywhere
+			// in a message, so look for the next video frame inside.
+			start := findVideoFrame(data)
+			if start < 0 {
+				return nil, nil
+			}
+			data = data[start:]
 		}
 		p.reset()
 	}
@@ -115,8 +122,8 @@ func (p *MediaParser) AppendMessage(data []byte, startsPacket bool) ([]MediaPack
 }
 
 // Gap tells the parser that messages were lost before the next one. It drops
-// what it holds and waits for a message that begins with a packet, instead of
-// completing a packet with the bytes of another.
+// what it holds and waits for the next packet start, instead of completing a
+// packet with the bytes of another.
 func (p *MediaParser) Gap() {
 	p.reset()
 	p.lost = true
@@ -157,6 +164,26 @@ func (p *MediaParser) skipPadding() (needMore bool) {
 	// Still undecided while a packet could begin within the next 7 bytes.
 	// Past that these bytes are filler, which the caller drops.
 	return len(p.buf) < bcmediaPadSize-1+4
+}
+
+// findVideoFrame returns where the header of a video frame begins in data, or
+// -1. Magic and codec name together are eight fixed bytes, enough not to be
+// found in the middle of a picture by accident.
+func findVideoFrame(data []byte) int {
+	for from := 0; ; {
+		i := bytes.Index(data[from:], []byte("dcH26"))
+		if i < 0 {
+			return -1
+		}
+		i += from
+		if i >= 2 && i+5 < len(data) && (data[i+5] == '4' || data[i+5] == '5') {
+			magic := binary.LittleEndian.Uint32(data[i-2:])
+			if (magic >= bcmediaIFrameMin && magic <= bcmediaIFrameMax) || (magic >= bcmediaPFrameMin && magic <= bcmediaPFrameMax) {
+				return i - 2
+			}
+		}
+		from = i + 1
+	}
 }
 
 // audioMagic strips the channel digit, so "05wb" and "15wb" compare equal.

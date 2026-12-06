@@ -1,6 +1,7 @@
 package baichuan
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
@@ -23,7 +24,7 @@ func newPipeClient(t *testing.T) (*Client, net.Conn) {
 		subs:          make(map[uint32]map[chan *Message]*subscription),
 		closed:        make(chan struct{}),
 	}
-	c.lastRecv.Store(time.Now().UnixNano())
+	c.created = time.Now()
 	c.wg.Add(1)
 	go c.readLoop()
 	t.Cleanup(func() {
@@ -42,6 +43,38 @@ func cameraMessage(msgID uint32, msgNum uint16, code uint16) []byte {
 	binary.LittleEndian.PutUint16(b[16:], code)
 	binary.LittleEndian.PutUint16(b[18:], classModernWithOffset)
 	return b
+}
+
+// answerRequests plays the camera: every request gets an empty reply with
+// status 200.
+func answerRequests(camera net.Conn) {
+	for {
+		header := make([]byte, 24)
+		if _, err := io.ReadFull(camera, header); err != nil {
+			return
+		}
+		body := make([]byte, binary.LittleEndian.Uint32(header[8:]))
+		if _, err := io.ReadFull(camera, body); err != nil {
+			return
+		}
+		msgID := binary.LittleEndian.Uint32(header[4:])
+		if msgID == msgIDPing {
+			continue // this camera does not answer pings
+		}
+		reply := cameraMessage(msgID, binary.LittleEndian.Uint16(header[14:]), 200)
+		go func() { _, _ = camera.Write(reply) }()
+	}
+}
+
+func recvMessage(t *testing.T, sub <-chan *Message) *Message {
+	t.Helper()
+	select {
+	case msg := <-sub:
+		return msg
+	case <-time.After(5 * time.Second):
+		t.Fatal("no message from the client's read loop")
+		return nil
+	}
 }
 
 // A subscriber that falls behind loses messages. The first one it gets after
@@ -63,7 +96,7 @@ func TestSubscriberIsToldAboutDroppedMessages(t *testing.T) {
 	}
 
 	for i := 0; i < cap(sub); i++ {
-		msg := <-sub
+		msg := recvMessage(t, sub)
 		if msg.Gap || msg.Header.MsgNum != uint16(i) {
 			t.Fatalf("message %d: msgNum=%d gap=%v, want an unmarked message %d", i, msg.Header.MsgNum, msg.Gap, i)
 		}
@@ -75,7 +108,7 @@ func TestSubscriberIsToldAboutDroppedMessages(t *testing.T) {
 		_, _ = camera.Write(cameraMessage(msgIDVideo, 9001, 200))
 	}()
 
-	msg := <-sub
+	msg := recvMessage(t, sub)
 	if !msg.Gap {
 		t.Fatalf("message %d after %d dropped ones is not marked", msg.Header.MsgNum, overflow)
 	}
@@ -83,7 +116,7 @@ func TestSubscriberIsToldAboutDroppedMessages(t *testing.T) {
 		t.Fatalf("message %d was delivered although the queue was full", msg.Header.MsgNum)
 	}
 	for msg.Header.MsgNum != 9001 {
-		msg = <-sub
+		msg = recvMessage(t, sub)
 		if msg.Gap {
 			t.Fatalf("message %d is marked although nothing was dropped before it", msg.Header.MsgNum)
 		}
@@ -124,12 +157,30 @@ func TestIdleConnectionWithoutPreviewStaysOpen(t *testing.T) {
 	}
 }
 
+// A preview that goes silent is a fault, and only for as long as it runs.
 func TestSilentPreviewClosesConnection(t *testing.T) {
 	shortenKeepAlive(t)
 	c, camera := newPipeClient(t)
-	c.previews.Add(1)
-	startKeepAlive(c, camera)
+	c.loggedIn = true
+	go answerRequests(camera)
+	c.wg.Add(1)
+	go c.keepAliveLoop()
 
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	reader, err := c.StartPreview(ctx, 0, StreamMain)
+	if err != nil {
+		t.Fatalf("StartPreview() error = %v", err)
+	}
+	reader.Close()
+	if closedWithin(c, 4*idleTimeout) {
+		t.Fatalf("connection closed although the preview was stopped: %v", c.Err())
+	}
+
+	if _, err := c.StartPreview(ctx, 0, StreamMain); err != nil {
+		t.Fatalf("StartPreview() error = %v", err)
+	}
 	if !closedWithin(c, 20*idleTimeout) {
 		t.Fatal("connection stayed open although the preview went silent")
 	}

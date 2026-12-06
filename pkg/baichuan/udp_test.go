@@ -162,12 +162,18 @@ func TestAckNoneLayout(t *testing.T) {
 		t.Fatalf("group id of an empty ack = %#x, want 0xFFFFFFFF", group)
 	}
 
-	raw, err = marshalUDPPacket(udpAckPacket{ConnectionID: 7, PacketID: 3})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if group := binary.LittleEndian.Uint32(raw[12:16]); group != 0 {
-		t.Fatalf("group id of a normal ack = %#x, want 0", group)
+	// with or without packets held behind a gap, every other ack has group 0
+	for _, pkt := range []udpAckPacket{
+		{ConnectionID: 7, PacketID: 3},
+		{ConnectionID: 7, PacketID: udpAckNone, Payload: []byte{0, 1}},
+	} {
+		raw, err = marshalUDPPacket(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if group := binary.LittleEndian.Uint32(raw[12:16]); group != 0 {
+			t.Fatalf("group id of ack %+v = %#x, want 0", pkt, group)
+		}
 	}
 }
 

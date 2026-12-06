@@ -324,8 +324,12 @@ func (s *uidSession) readLoop() {
 			if err := xml.Unmarshal(decrypted, &envelope); err != nil {
 				continue
 			}
-			// the camera's own heartbeats arrive here
-			lastHeard = time.Now()
+			// The camera's heartbeat for this session shows it is alive.
+			// Anything else from its address may be a camera that has
+			// restarted and knows nothing of the session.
+			if hb := envelope.D2CHB; hb != nil && hb.CID == s.clientID && hb.DID == s.cameraID {
+				lastHeard = time.Now()
+			}
 			if envelope.D2CDisc != nil && envelope.D2CDisc.CID == s.clientID && envelope.D2CDisc.DID == s.cameraID {
 				s.shutdown(fmt.Errorf("camera requested uid disconnect"))
 				return
@@ -436,10 +440,10 @@ func (s *uidSession) writeLoop() {
 				return
 			}
 
-			if _, err := s.conn.WriteToUDP(packet, s.remoteAddr); err != nil {
-				s.shutdown(err)
-				return
-			}
+			// A failed write is not the end: the packet is on record and
+			// goes out again with the next resend. A link that stays down
+			// ends the session through the silence limit.
+			_, _ = s.conn.WriteToUDP(packet, s.remoteAddr)
 
 		case now := <-ticker.C:
 			var resend [][]byte

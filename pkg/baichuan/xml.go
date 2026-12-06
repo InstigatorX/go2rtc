@@ -1,6 +1,7 @@
 package baichuan
 
 import (
+	"bytes"
 	"encoding/xml"
 	"fmt"
 	"strings"
@@ -71,6 +72,23 @@ func marshalXMLDocument(v any) ([]byte, error) {
 	}
 
 	return append([]byte(xml.Header), body...), nil
+}
+
+// cameraXMLHeader is the declaration the cameras themselves write, with a
+// space before the closing "?>".
+const cameraXMLHeader = `<?xml version="1.0" encoding="UTF-8" ?>` + "\n"
+
+// marshalCameraXML renders a document the way cameras write their own: one
+// element per line and a trailing newline. Some firmware answers a TalkConfig
+// in any other layout with status 400.
+func marshalCameraXML(v any) ([]byte, error) {
+	body, err := xml.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+
+	body = bytes.ReplaceAll(body, []byte("><"), []byte(">\n<"))
+	return append(append([]byte(cameraXMLHeader), body...), '\n'), nil
 }
 
 func buildLoginXML(userHash string, passwordHash string) ([]byte, error) {

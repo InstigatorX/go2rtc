@@ -2,8 +2,11 @@ package baichuan
 
 import (
 	"bytes"
+	"net"
 	"reflect"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestContiguousPayloads(t *testing.T) {
@@ -11,32 +14,37 @@ func TestContiguousPayloads(t *testing.T) {
 	var consumedID uint32
 	var hasConsumed bool
 
-	// Initial packet 10
-	store[10] = []byte("pkt10")
+	// Packet 1 overtakes packet 0: nothing may be delivered yet.
+	store[1] = []byte("pkt1")
 	chunks := contiguousPayloads(store, &consumedID, &hasConsumed)
-	if len(chunks) != 1 || !bytes.Equal(chunks[0], []byte("pkt10")) {
-		t.Fatalf("unexpected chunks: %v", chunks)
-	}
-	if consumedID != 10 || !hasConsumed {
-		t.Fatalf("expected consumedID 10, got %d (hasConsumed: %v)", consumedID, hasConsumed)
+	if len(chunks) != 0 || hasConsumed {
+		t.Fatalf("delivered %v before packet 0 arrived", chunks)
 	}
 
-	// Out of order: 12 and 13 arrive before 11
-	store[12] = []byte("pkt12")
-	store[13] = []byte("pkt13")
+	store[0] = []byte("pkt0")
+	chunks = contiguousPayloads(store, &consumedID, &hasConsumed)
+	if len(chunks) != 2 || !bytes.Equal(chunks[0], []byte("pkt0")) || !bytes.Equal(chunks[1], []byte("pkt1")) {
+		t.Fatalf("unexpected chunks: %q", chunks)
+	}
+	if consumedID != 1 || !hasConsumed {
+		t.Fatalf("expected consumedID 1, got %d (hasConsumed: %v)", consumedID, hasConsumed)
+	}
+
+	// Out of order: 3 and 4 arrive before 2
+	store[3] = []byte("pkt3")
+	store[4] = []byte("pkt4")
 	chunks = contiguousPayloads(store, &consumedID, &hasConsumed)
 	if len(chunks) != 0 {
-		t.Fatalf("expected 0 chunks while waiting for pkt11, got %d", len(chunks))
+		t.Fatalf("expected 0 chunks while waiting for pkt2, got %d", len(chunks))
 	}
 
-	// Packet 11 arrives: should consume 11, 12, 13
-	store[11] = []byte("pkt11")
+	store[2] = []byte("pkt2")
 	chunks = contiguousPayloads(store, &consumedID, &hasConsumed)
 	if len(chunks) != 3 {
 		t.Fatalf("expected 3 chunks, got %d", len(chunks))
 	}
-	if consumedID != 13 {
-		t.Fatalf("expected consumedID 13, got %d", consumedID)
+	if consumedID != 4 {
+		t.Fatalf("expected consumedID 4, got %d", consumedID)
 	}
 	if len(store) != 0 {
 		t.Fatalf("expected store to be empty, got %d items", len(store))
@@ -46,51 +54,204 @@ func TestContiguousPayloads(t *testing.T) {
 func TestAckWindow(t *testing.T) {
 	store := make(map[uint32][]byte)
 
-	// Not consumed yet
-	_, _, ok := ackWindow(store, 0, false)
-	if ok {
-		t.Fatalf("expected ackWindow to return false when hasConsumed is false")
+	// Nothing received yet: the ack says so instead of naming packet 0.
+	start, payload := ackWindow(store, 0, false)
+	if start != udpAckNone || len(payload) != 0 {
+		t.Fatalf("expected (none, nil), got (%#x, %v)", start, payload)
 	}
 
+	// Packet 1 is held while packet 0 is still missing.
+	store[1] = []byte("pkt1")
+	start, payload = ackWindow(store, 0, false)
+	if start != udpAckNone || !reflect.DeepEqual(payload, []byte{0, 1}) {
+		t.Fatalf("expected (none, [0 1]), got (%#x, %v)", start, payload)
+	}
+	delete(store, 1)
+
 	// Nothing missing, no future packets
-	start, payload, ok := ackWindow(store, 10, true)
-	if !ok || start != 10 || len(payload) != 0 {
-		t.Fatalf("expected (10, nil, true), got (%d, %v, %v)", start, payload, ok)
+	start, payload = ackWindow(store, 10, true)
+	if start != 10 || len(payload) != 0 {
+		t.Fatalf("expected (10, nil), got (%d, %v)", start, payload)
 	}
 
 	// Gap: have 12 and 14, missing 11 and 13
 	store[12] = []byte("pkt12")
 	store[14] = []byte("pkt14")
-	start, payload, ok = ackWindow(store, 10, true)
-	if !ok || start != 10 {
-		t.Fatalf("expected start 10, got %d", start)
-	}
-	// Missing 11 (0), have 12 (1), missing 13 (0), have 14 (1)
-	expectedPayload := []byte{0, 1, 0, 1}
-	if !reflect.DeepEqual(payload, expectedPayload) {
-		t.Fatalf("expected payload %v, got %v", expectedPayload, payload)
-	}
-}
-
-func TestAckWindowStaleUnderflowPrevention(t *testing.T) {
-	// Scenario reported by user: stale packets <= consumedID remain in store
-	// (e.g. retransmitted packets)
-	store := make(map[uint32][]byte)
-	store[5] = []byte("stale5")
-
-	// consumed is 10. end is 5. If not guarded, end-start underflows uint32 to ~4G.
-	start, payload, ok := ackWindow(store, 10, true)
-	if !ok {
-		t.Fatalf("expected ok true")
-	}
+	start, payload = ackWindow(store, 10, true)
 	if start != 10 {
 		t.Fatalf("expected start 10, got %d", start)
 	}
-	if len(payload) != 0 {
-		t.Fatalf("expected empty payload, got %v", payload)
+	if expected := []byte{0, 1, 0, 1}; !reflect.DeepEqual(payload, expected) {
+		t.Fatalf("expected payload %v, got %v", expected, payload)
 	}
-	// Stale packet <= start should be pruned from store
-	if _, exists := store[5]; exists {
-		t.Fatalf("expected stale packet 5 to be deleted from store")
+}
+
+func TestAckWindowIgnoresPacketsOutsideWindow(t *testing.T) {
+	store := make(map[uint32][]byte)
+	store[5] = []byte("stale retransmit")
+	store[0x40000000] = []byte("far ahead")
+	store[12] = []byte("pkt12")
+
+	start, payload := ackWindow(store, 10, true)
+	if start != 10 {
+		t.Fatalf("expected start 10, got %d", start)
+	}
+	// Neither stray packet may size the bitmap: one far-ahead id used to
+	// allocate a gigabyte here.
+	if expected := []byte{0, 1}; !reflect.DeepEqual(payload, expected) {
+		t.Fatalf("expected payload %v, got %v", expected, payload)
+	}
+	if len(store) != 1 {
+		t.Fatalf("expected only packet 12 to remain, got %d packets", len(store))
+	}
+}
+
+func TestAckWindowAcrossWrap(t *testing.T) {
+	store := map[uint32][]byte{1: []byte("after wrap")}
+
+	start, payload := ackWindow(store, 0xFFFFFFFE, true)
+	if start != 0xFFFFFFFE {
+		t.Fatalf("expected start 0xFFFFFFFE, got %#x", start)
+	}
+	// missing 0xFFFFFFFF and 0, holding 1
+	if expected := []byte{0, 0, 1}; !reflect.DeepEqual(payload, expected) {
+		t.Fatalf("expected payload %v, got %v", expected, payload)
+	}
+}
+
+func newTestSession(t *testing.T, remote *net.UDPAddr) *uidSession {
+	t.Helper()
+
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &uidSession{
+		conn:        conn,
+		remoteAddr:  remote,
+		mtu:         int(defaultUIDMTU),
+		clientID:    111,
+		cameraID:    222,
+		readQueue:   make(chan []byte, 128),
+		writeQueue:  make(chan []byte, 128),
+		closeCh:     make(chan struct{}),
+		sentPackets: make(map[uint32]*udpSent),
+		recvPackets: make(map[uint32][]byte),
+	}
+	s.wg.Add(2)
+	go s.readLoop()
+	go s.writeLoop()
+	return s
+}
+
+// A camera that has received nothing acks with the "none" id. That must not
+// be read as "everything up to 0xFFFFFFFF arrived".
+func TestUIDSessionAckNoneKeepsUnackedPackets(t *testing.T) {
+	camera, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer camera.Close()
+
+	s := newTestSession(t, camera.LocalAddr().(*net.UDPAddr))
+	defer s.Close()
+
+	if _, err := s.Write([]byte("login")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "packet to be sent", func() bool { return s.unacked() == 1 })
+
+	send := func(pkt udpAckPacket) {
+		t.Helper()
+		raw, err := marshalUDPPacket(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := camera.WriteToUDP(raw, s.conn.LocalAddr().(*net.UDPAddr)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	send(udpAckPacket{ConnectionID: s.clientID, PacketID: udpAckNone})
+	time.Sleep(100 * time.Millisecond)
+	if got := s.unacked(); got != 1 {
+		t.Fatalf("unacked packets after a \"none\" ack = %d, want 1", got)
+	}
+
+	send(udpAckPacket{ConnectionID: s.clientID, PacketID: 0})
+	waitFor(t, "packet to be acknowledged", func() bool { return s.unacked() == 0 })
+}
+
+// The session has to resend at the pace of the official client and say
+// goodbye, rather than repeat every unacknowledged packet ten times a second.
+func TestUIDSessionResendHeartbeatAndDisconnect(t *testing.T) {
+	camera, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer camera.Close()
+
+	var data, heartbeats, disconnects atomic.Int64
+	go func() {
+		buf := make([]byte, udpReadBuffer)
+		for {
+			n, _, err := camera.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			packet, err := parseUDPPacket(buf[:n])
+			if err != nil {
+				continue
+			}
+			switch pkt := packet.(type) {
+			case udpDataPacket:
+				data.Add(1)
+			case udpDiscoveryPacket:
+				xmlText := string(UDPXOR(pkt.TID, pkt.Payload))
+				switch {
+				case bytes.Contains([]byte(xmlText), []byte("<C2D_HB>")):
+					heartbeats.Add(1)
+				case bytes.Contains([]byte(xmlText), []byte("<C2D_DISC>")):
+					disconnects.Add(1)
+				}
+			}
+		}
+	}()
+
+	s := newTestSession(t, camera.LocalAddr().(*net.UDPAddr))
+
+	for i := 0; i < 10; i++ {
+		if _, err := s.Write([]byte("keepalive")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(1200 * time.Millisecond)
+
+	// 10 packets, never acknowledged: sent once and repeated at 500 ms and 1 s
+	if got := data.Load(); got < 20 || got > 30 {
+		t.Fatalf("data packets in 1.2s = %d, want 30 (10 sent, repeated twice)", got)
+	}
+	if got := heartbeats.Load(); got < 1 || got > 3 {
+		t.Fatalf("heartbeats in 1.2s = %d, want 2", got)
+	}
+
+	_ = s.Close()
+	waitFor(t, "disconnect notice", func() bool { return disconnects.Load() > 0 })
+}
+
+func (s *uidSession) unacked() int {
+	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
+	return len(s.sentPackets)
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

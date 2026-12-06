@@ -19,103 +19,40 @@ func (c *Client) GetMedias() []*core.Media {
 	return c.medias
 }
 
+const (
+	// probeTimeout is longer than core.ProbeTimeout (5s) because long-GOP
+	// cameras (e.g. Trackmix) have 2-4s keyframe intervals, and any packet drop
+	// or missing VPS/SPS can require waiting for a second keyframe.
+	probeTimeout = 10 * time.Second
+	// probeAudioGrace is how long Probe keeps waiting for audio once it has
+	// the video codec. A camera with audio sends a frame every 64 ms, so one
+	// that is still silent after this has its microphone off or has none.
+	probeAudioGrace = time.Second
+	// probeBufferLimit bounds what Probe keeps for Start to replay.
+	probeBufferLimit = 32 << 20
+)
+
 func (c *Client) Probe() error {
 	c.logDebug("probing stream")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	c.cancel = cancel
-
-	reader, err := c.bc.StartPreview(ctx, c.channel, c.stream)
-	if err != nil {
-		return fmt.Errorf("reolink: start preview for probe failed: %w", err)
-	}
-	c.reader = reader
-
 	var vcodec, acodec *core.Codec
-	var iframeTries int
-	// Use a 10s timeout instead of core.ProbeTimeout (5s) because long-GOP cameras (e.g. Trackmix)
-	// have 2-4s keyframe intervals, and any packet drop or missing VPS/SPS can require waiting
-	// for a second keyframe, which would exceed a 5s timeout and cause random loading failures.
-	timeout := time.After(10 * time.Second)
 
-ProbeLoop:
-	for (c.videoEnabled && vcodec == nil) || (c.audioEnabled && acodec == nil) {
-		select {
-		case <-timeout:
-			if c.videoEnabled && vcodec == nil {
-				return fmt.Errorf("reolink: probe timeout waiting for video iframe")
-			}
-			c.logDebug("probe timeout, proceeding with available codecs")
-			break ProbeLoop
-		case packet, ok := <-reader.Packets:
-			if !ok {
-				if err := c.bc.Err(); err != nil {
-					return err
-				}
-				return fmt.Errorf("reolink: stream closed during probe")
-			}
+	// A talkback-only source has nothing to learn from the stream, and asking
+	// for it would make the camera send video that nobody reads.
+	if c.videoEnabled || c.audioEnabled {
+		ctx, cancel := context.WithTimeout(context.Background(), core.ConnDialTimeout)
+		reader, err := c.bc.StartPreview(ctx, c.channel, c.stream)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("reolink: start preview for probe failed: %w", err)
+		}
+		c.setReader(reader)
 
-			if packet.Kind == baichuan.MediaPacketIFrame && vcodec == nil {
-				c.logDebug("probe got iframe codec=%s len=%d tries=%d", packet.Codec, len(packet.Data), iframeTries)
-				saved := packet
-				c.probeIFrame = &saved
-				iframeTries++
-				if packet.Codec == "H265" {
-					nalus := splitAnnexB(packet.Data)
-					nalus = filterH265DecodableNALs(nalus)
-					nalus = reorderH265NALsForAccessUnit(nalus)
-
-					var b []byte
-					for _, n := range nalus {
-						b = append(b, 0, 0, 0, 1)
-						b = append(b, n...)
-					}
-
-					buf := annexb.EncodeToAVCC(b)
-					if len(buf) >= 5 && h265.NALUType(buf) == h265.NALUTypeVPS {
-						vcodec = h265.AVCCToCodec(buf)
-						c.logDebug("probe H265 fmtp=%s", vcodec.FmtpLine)
-					} else if iframeTries < 3 {
-						c.logDebug("probe H265 iframe missing VPS, waiting for next one")
-						c.probeIFrame = nil
-					} else {
-						c.logDebug("probe H265 iframe missing VPS, using bare codec")
-						vcodec = &core.Codec{Name: core.CodecH265, ClockRate: 90000, PayloadType: core.PayloadTypeRAW}
-					}
-				} else {
-					buf := annexb.EncodeToAVCC(packet.Data)
-					if len(buf) >= 5 && h264.NALUType(buf) == h264.NALUTypeSPS {
-						vcodec = h264.AVCCToCodec(buf)
-						c.logDebug("probe H264 fmtp=%s", vcodec.FmtpLine)
-					} else if iframeTries < 3 {
-						c.logDebug("probe H264 iframe missing SPS, waiting for next one")
-						c.probeIFrame = nil
-					} else {
-						c.logDebug("probe H264 iframe missing SPS, using bare codec")
-						vcodec = &core.Codec{Name: core.CodecH264, ClockRate: 90000, PayloadType: core.PayloadTypeRAW}
-					}
-				}
-			} else if (packet.Kind == baichuan.MediaPacketAAC || packet.Kind == baichuan.MediaPacketADPCM) && acodec == nil {
-				if packet.Kind == baichuan.MediaPacketAAC {
-					if aac.IsADTS(packet.Data) {
-						acodec = aac.ADTSToCodec(packet.Data)
-						c.logDebug("probe got AAC (ADTS) rate=%d ch=%d fmtp=%s", acodec.ClockRate, acodec.Channels, acodec.FmtpLine)
-					} else {
-						config := aac.EncodeConfig(aac.TypeAACLC, 16000, 1, false)
-						acodec = aac.ConfigToCodec(config)
-						c.logDebug("probe got AAC (raw) rate=%d", acodec.ClockRate)
-					}
-				} else {
-					acodec = &core.Codec{
-						Name:      core.CodecPCMA,
-						ClockRate: 8000,
-						Channels:  1,
-					}
-					c.logDebug("probe got ADPCM -> PCMA rate=8000 ch=1")
-				}
-			}
+		if vcodec, acodec, err = c.probeCodecs(reader); err != nil {
+			return err
 		}
 	}
+
 	c.medias = []*core.Media{}
 
 	if c.videoEnabled && vcodec != nil {
@@ -158,6 +95,139 @@ ProbeLoop:
 	return nil
 }
 
+// probeCodecs reads the stream until the codecs are known. Everything from the
+// keyframe that supplied the video codec onwards is kept in probeBuf, so the
+// stream Start hands out begins at that keyframe without a hole after it.
+func (c *Client) probeCodecs(reader *baichuan.MediaReader) (vcodec, acodec *core.Codec, err error) {
+	var iframeTries int
+	var audioGrace <-chan time.Time
+	timeout := time.After(probeTimeout)
+
+	for (c.videoEnabled && vcodec == nil) || (c.audioEnabled && acodec == nil) {
+		select {
+		case <-timeout:
+			if c.videoEnabled && vcodec == nil {
+				return nil, nil, fmt.Errorf("reolink: probe timeout waiting for video iframe")
+			}
+			c.logDebug("probe timeout, proceeding with available codecs")
+			return vcodec, acodec, nil
+
+		case <-audioGrace:
+			c.logDebug("no audio within %s of the keyframe, proceeding without it", probeAudioGrace)
+			return vcodec, acodec, nil
+
+		case packet, ok := <-reader.Packets:
+			if !ok {
+				if err := c.bc.Err(); err != nil {
+					return nil, nil, err
+				}
+				return nil, nil, fmt.Errorf("reolink: stream closed during probe")
+			}
+
+			switch {
+			case packet.Kind == baichuan.MediaPacketIFrame && c.videoEnabled && vcodec == nil:
+				c.logDebug("probe got iframe codec=%s len=%d tries=%d", packet.Codec, len(packet.Data), iframeTries)
+				iframeTries++
+				vcodec = c.probeVideoCodec(packet, iframeTries >= 3)
+				if vcodec == nil {
+					continue
+				}
+				c.probeBuf, c.probeBufBytes = nil, 0
+				c.keepForStart(packet)
+				if c.audioEnabled && acodec == nil {
+					audioGrace = time.After(probeAudioGrace)
+				}
+				continue
+
+			case (packet.Kind == baichuan.MediaPacketAAC || packet.Kind == baichuan.MediaPacketADPCM) && c.audioEnabled && acodec == nil:
+				acodec = c.probeAudioCodec(packet)
+			}
+
+			if vcodec != nil {
+				c.keepForStart(packet)
+			}
+		}
+	}
+
+	return vcodec, acodec, nil
+}
+
+// keepForStart saves a packet read during Probe for Start to replay.
+func (c *Client) keepForStart(packet baichuan.MediaPacket) {
+	if c.probeBufBytes+len(packet.Data) > probeBufferLimit {
+		return
+	}
+	c.probeBuf = append(c.probeBuf, packet)
+	c.probeBufBytes += len(packet.Data)
+}
+
+// probeVideoCodec builds the codec from a keyframe. It returns nil for a
+// keyframe without parameter sets unless lastTry says to settle for a codec
+// without them.
+func (c *Client) probeVideoCodec(packet baichuan.MediaPacket, lastTry bool) *core.Codec {
+	if packet.Codec == "H265" {
+		nalus := splitAnnexB(packet.Data)
+		nalus = filterH265DecodableNALs(nalus)
+		nalus = reorderH265NALsForAccessUnit(nalus)
+
+		var b []byte
+		for _, n := range nalus {
+			b = append(b, 0, 0, 0, 1)
+			b = append(b, n...)
+		}
+
+		buf := annexb.EncodeToAVCC(b)
+		if len(buf) >= 5 && h265.NALUType(buf) == h265.NALUTypeVPS {
+			codec := h265.AVCCToCodec(buf)
+			c.logDebug("probe H265 fmtp=%s", codec.FmtpLine)
+			return codec
+		}
+		if !lastTry {
+			c.logDebug("probe H265 iframe missing VPS, waiting for next one")
+			return nil
+		}
+		c.logDebug("probe H265 iframe missing VPS, using bare codec")
+		return &core.Codec{Name: core.CodecH265, ClockRate: 90000, PayloadType: core.PayloadTypeRAW}
+	}
+
+	buf := annexb.EncodeToAVCC(packet.Data)
+	if len(buf) >= 5 && h264.NALUType(buf) == h264.NALUTypeSPS {
+		codec := h264.AVCCToCodec(buf)
+		c.logDebug("probe H264 fmtp=%s", codec.FmtpLine)
+		return codec
+	}
+	if !lastTry {
+		c.logDebug("probe H264 iframe missing SPS, waiting for next one")
+		return nil
+	}
+	c.logDebug("probe H264 iframe missing SPS, using bare codec")
+	return &core.Codec{Name: core.CodecH264, ClockRate: 90000, PayloadType: core.PayloadTypeRAW}
+}
+
+func (c *Client) probeAudioCodec(packet baichuan.MediaPacket) *core.Codec {
+	if packet.Kind == baichuan.MediaPacketADPCM {
+		c.logDebug("probe got ADPCM -> PCMA rate=8000 ch=1")
+		return &core.Codec{
+			Name:      core.CodecPCMA,
+			ClockRate: 8000,
+			Channels:  1,
+		}
+	}
+
+	if aac.IsADTS(packet.Data) {
+		codec := aac.ADTSToCodec(packet.Data)
+		c.logDebug("probe got AAC (ADTS) rate=%d ch=%d fmtp=%s", codec.ClockRate, codec.Channels, codec.FmtpLine)
+		return codec
+	}
+
+	// no header to read the format from: assume what these cameras use
+	c.rawAAC = true
+	config := aac.EncodeConfig(aac.TypeAACLC, 16000, 1, false)
+	codec := aac.ConfigToCodec(config)
+	c.logDebug("probe got AAC (raw) rate=%d", codec.ClockRate)
+	return codec
+}
+
 func (c *Client) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, error) {
 	for _, track := range c.receivers {
 		if track.Codec == codec {
@@ -172,56 +242,90 @@ func (c *Client) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver,
 }
 
 func (c *Client) Start() error {
-	c.logDebug("Start() called, receivers=%d reader=%v", len(c.receivers), c.reader != nil)
+	c.mu.Lock()
+	reader := c.reader
+	c.mu.Unlock()
+
+	c.logDebug("Start() called, receivers=%d reader=%v", len(c.receivers), reader != nil)
 
 	if len(c.receivers) == 0 {
-		c.logDebug("no receivers, backchannel-only stream started")
-		ch := make(chan struct{})
-		c.cancel = func() {
-			close(ch)
+		// Only talkback is used. Stop the preview Probe started: nothing
+		// reads it, and the camera would keep sending it regardless.
+		if reader := c.takeReader(); reader != nil {
+			reader.Close()
 		}
-		<-ch
-		return nil
+		c.probeBuf, c.probeBufBytes = nil, 0
+		c.logDebug("no receivers, backchannel-only stream started")
+
+		var disconnected <-chan struct{}
+		if c.bc != nil {
+			disconnected = c.bc.Done()
+		}
+		select {
+		case <-c.doneCh():
+			return nil
+		case <-disconnected:
+			return c.disconnectErr()
+		}
 	}
 
-	if c.reader == nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		c.cancel = cancel
+	if reader == nil {
+		// Close takes the reader after marking the client closed, so a
+		// missing reader on a closed client means Close got here first.
+		if c.isClosed() {
+			return nil
+		}
 
-		reader, err := c.bc.StartPreview(ctx, c.channel, c.stream)
+		ctx, cancel := context.WithTimeout(context.Background(), core.ConnDialTimeout)
+		var err error
+		reader, err = c.bc.StartPreview(ctx, c.channel, c.stream)
+		cancel()
 		if err != nil {
 			return err
 		}
-		c.reader = reader
+		c.setReader(reader)
 	}
 
 	var videoCount, audioCount int
 
-	// replay the I-Frame that was consumed during Probe
-	if c.probeIFrame != nil {
-		c.processPacket(*c.probeIFrame, &videoCount, &audioCount)
-		c.probeIFrame = nil
+	// replay what Probe read, starting at the keyframe it took the codec from
+	for _, packet := range c.probeBuf {
+		c.processPacket(packet, &videoCount, &audioCount)
 	}
+	c.probeBuf, c.probeBufBytes = nil, 0
 
 	for {
-		packet, ok := <-c.reader.Packets
+		packet, ok := <-reader.Packets
 		if !ok {
-			c.talkMu.Lock()
-			closed := c.closed
-			c.talkMu.Unlock()
-			if closed {
-				return nil
-			}
-			err := c.bc.Err()
-			if err == nil {
-				err = fmt.Errorf("reolink: media stream closed")
-			}
-			c.logWarn("camera disconnected: %v, attempting to reconnect", err)
-			return err
+			return c.disconnectErr()
 		}
 
 		c.processPacket(packet, &videoCount, &audioCount)
 	}
+}
+
+func (c *Client) isClosed() bool {
+	c.talkMu.Lock()
+	defer c.talkMu.Unlock()
+	return c.closed
+}
+
+// disconnectErr is what Start returns when the connection ends: nil after
+// Close, the reason otherwise, so the stream is reconnected.
+func (c *Client) disconnectErr() error {
+	if c.isClosed() {
+		return nil
+	}
+
+	var err error
+	if c.bc != nil {
+		err = c.bc.Err()
+	}
+	if err == nil {
+		err = fmt.Errorf("reolink: media stream closed")
+	}
+	c.logWarn("camera disconnected: %v, attempting to reconnect", err)
+	return err
 }
 
 func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCount *int) {
@@ -235,7 +339,6 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 		if !packet.HasTimestamp {
 			return
 		}
-
 
 		if packet.Codec == "H265" {
 			// NALU reordering...
@@ -326,7 +429,18 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 		payload := packet.Data
 		for len(payload) > 0 {
 			if !aac.IsADTS(payload) {
-				break // reached padding or invalid data
+				// Probe announced headerless AAC for this camera, so the
+				// payload is one frame; otherwise it is padding or junk.
+				if c.rawAAC && len(pkts) == 0 {
+					pkts = append(pkts, &core.Packet{
+						Header: rtp.Header{
+							Version: aac.RTPPacketVersionAAC,
+							Marker:  true,
+						},
+						Payload: payload,
+					})
+				}
+				break
 			}
 
 			headerLen := aac.ADTSHeaderLen(payload)
@@ -374,8 +488,6 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 				c.audioSamples = uint64(elapsed.Microseconds()) * uint64(clockRate) / 1_000_000
 			}
 		}
-
-
 
 		var outPkts []*core.Packet
 		for _, pkt := range pkts {
@@ -481,8 +593,6 @@ func (c *Client) processPacket(packet baichuan.MediaPacket, videoCount, audioCou
 			}
 			pkts = append(pkts, pkt)
 		}
-
-
 
 		var outPkts []*core.Packet
 		for _, pkt := range pkts {
@@ -591,8 +701,6 @@ func (u *timestampUnwrapper) unwrap(ts32 uint32) uint64 {
 	}
 	return continuous
 }
-
-
 
 func unwrapTimestamp(ts32 uint32, highest64 uint64) uint64 {
 	if highest64 == 0 {

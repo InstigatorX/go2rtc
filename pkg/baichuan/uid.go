@@ -33,7 +33,7 @@ type uidSession struct {
 	readBuf bytes.Buffer
 
 	sentMu       sync.Mutex
-	sentPackets  map[uint32][]byte
+	sentPackets  map[uint32]*udpSent
 	nextPacketID uint32
 
 	recvMu      sync.Mutex
@@ -41,6 +41,27 @@ type uidSession struct {
 	consumedID  uint32
 	hasConsumed bool
 }
+
+// udpSent is a data packet the camera has not acknowledged yet.
+type udpSent struct {
+	packet []byte
+	sentAt time.Time
+}
+
+const (
+	// Timing of the official client, as the open implementations record it:
+	// acks go out continuously and double as flow control, an unacknowledged
+	// packet is repeated every 500 ms, and a heartbeat every second keeps the
+	// session open while there is nothing else to say.
+	udpAckInterval       = 20 * time.Millisecond
+	udpResendInterval    = 500 * time.Millisecond
+	udpHeartbeatInterval = time.Second
+	// udpSilenceLimit ends a session the camera has sent nothing on.
+	udpSilenceLimit = 15 * time.Second
+	// udpReadBuffer is larger than any datagram, so a camera that reads the
+	// MTU as payload size rather than packet size is not truncated.
+	udpReadBuffer = 65536
+)
 
 func dialUIDLocal(ctx context.Context, uid string, timeout time.Duration) (*uidSession, error) {
 	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
@@ -85,6 +106,7 @@ func dialUIDLocal(ctx context.Context, uid string, timeout time.Duration) (*uidS
 	}
 
 	broadcasts := ipv4Broadcasts()
+	buf := make([]byte, udpReadBuffer)
 	deadline := time.Now().Add(timeout)
 	nextSend := time.Time{}
 
@@ -116,7 +138,6 @@ func dialUIDLocal(ctx context.Context, uid string, timeout time.Duration) (*uidS
 			return nil, err
 		}
 
-		buf := make([]byte, defaultUIDMTU)
 		n, addr, err := udpConn.ReadFromUDP(buf)
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -154,7 +175,7 @@ func dialUIDLocal(ctx context.Context, uid string, timeout time.Duration) (*uidS
 			readQueue:   make(chan []byte, 128),
 			writeQueue:  make(chan []byte, 128),
 			closeCh:     make(chan struct{}),
-			sentPackets: make(map[uint32][]byte),
+			sentPackets: make(map[uint32]*udpSent),
 			recvPackets: make(map[uint32][]byte),
 		}
 		session.wg.Add(2)
@@ -230,20 +251,48 @@ func (s *uidSession) shutdown(err error) {
 	s.closeOnce.Do(func() {
 		s.closeState.set(err)
 		close(s.closeCh)
+		// Tell the camera, so it can drop the session (and a battery camera
+		// can go back to sleep) instead of waiting for it to time out.
+		for i := 0; i < 2; i++ {
+			s.sendControl(udpP2PEnvelope{C2DDisc: &udpDisconnect{CID: s.clientID, DID: s.cameraID}})
+		}
 		_ = s.conn.Close()
 	})
+}
+
+// sendControl sends a session control message. They travel as discovery
+// packets, unnumbered and unacknowledged.
+func (s *uidSession) sendControl(envelope udpP2PEnvelope) {
+	xmlPayload, err := marshalUDPXML(envelope)
+	if err != nil {
+		return
+	}
+	tid := uint32(randomUint8())
+	packet, err := marshalUDPPacket(udpDiscoveryPacket{TID: tid, Payload: UDPXOR(tid, xmlPayload)})
+	if err != nil {
+		return
+	}
+	_, _ = s.conn.WriteToUDP(packet, s.remoteAddr)
 }
 
 func (s *uidSession) readLoop() {
 	defer s.wg.Done()
 	defer close(s.readQueue)
 
-	buf := make([]byte, s.mtu)
+	buf := make([]byte, udpReadBuffer)
+	lastHeard := time.Now()
 	for {
 		select {
 		case <-s.closeCh:
 			return
 		default:
+		}
+
+		// Without this a camera that loses power or Wi-Fi leaves a session
+		// that never ends: nothing else here fails when packets stop coming.
+		if silence := time.Since(lastHeard); silence > udpSilenceLimit {
+			s.shutdown(fmt.Errorf("uid session timed out: camera silent for %s", silence.Round(time.Second)))
+			return
 		}
 
 		_ = s.conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
@@ -284,10 +333,16 @@ func (s *uidSession) readLoop() {
 			if pkt.ConnectionID != s.clientID {
 				continue
 			}
+			lastHeard = time.Now()
+
 			s.sentMu.Lock()
-			for packetID := range s.sentPackets {
-				if packetID <= pkt.PacketID {
-					delete(s.sentPackets, packetID)
+			// udpAckNone means the camera has received nothing yet. Reading
+			// it as a packet id would acknowledge everything ever sent.
+			if pkt.PacketID != udpAckNone {
+				for packetID := range s.sentPackets {
+					if int32(packetID-pkt.PacketID) <= 0 { //#nosec G115
+						delete(s.sentPackets, packetID)
+					}
 				}
 			}
 			for idx, value := range pkt.Payload {
@@ -303,10 +358,18 @@ func (s *uidSession) readLoop() {
 				continue
 			}
 
+			lastHeard = time.Now()
+
 			s.recvMu.Lock()
-			// ignore retransmits of packets already consumed, otherwise
-			// they stay in recvPackets forever and break ackWindow (uint32 underflow)
-			if s.hasConsumed && pkt.PacketID <= s.consumedID {
+			// Keep only packets inside the receive window. Behind it are
+			// retransmits of packets already delivered; far ahead of it is
+			// nothing a healthy session produces, and storing those would
+			// let the reorder buffer grow without limit.
+			next := uint32(0)
+			if s.hasConsumed {
+				next = s.consumedID + 1
+			}
+			if pkt.PacketID-next >= udpRecvWindow {
 				s.recvMu.Unlock()
 				continue
 			}
@@ -330,8 +393,10 @@ func (s *uidSession) readLoop() {
 func (s *uidSession) writeLoop() {
 	defer s.wg.Done()
 
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(udpAckInterval)
 	defer ticker.Stop()
+
+	var lastHeartbeat time.Time
 
 	for {
 		select {
@@ -344,6 +409,11 @@ func (s *uidSession) writeLoop() {
 			}
 
 			s.sentMu.Lock()
+			if len(s.sentPackets) >= udpSendWindow {
+				s.sentMu.Unlock()
+				s.shutdown(fmt.Errorf("uid session stalled: camera is not acknowledging"))
+				return
+			}
 			packetID := s.nextPacketID
 			s.nextPacketID++
 			s.sentMu.Unlock()
@@ -364,22 +434,31 @@ func (s *uidSession) writeLoop() {
 			}
 
 			s.sentMu.Lock()
-			s.sentPackets[packetID] = packet
+			s.sentPackets[packetID] = &udpSent{packet: packet, sentAt: time.Now()}
 			s.sentMu.Unlock()
 
-		case <-ticker.C:
+		case now := <-ticker.C:
+			var resend [][]byte
 			s.sentMu.Lock()
-			for _, packet := range s.sentPackets {
+			for _, sent := range s.sentPackets {
+				if now.Sub(sent.sentAt) >= udpResendInterval {
+					sent.sentAt = now
+					resend = append(resend, sent.packet)
+				}
+			}
+			s.sentMu.Unlock()
+			for _, packet := range resend {
 				_, _ = s.conn.WriteToUDP(packet, s.remoteAddr)
 			}
-			s.sentMu.Unlock()
+
+			if now.Sub(lastHeartbeat) >= udpHeartbeatInterval {
+				lastHeartbeat = now
+				s.sendControl(udpP2PEnvelope{C2DHB: &udpDisconnect{CID: s.clientID, DID: s.cameraID}})
+			}
 
 			s.recvMu.Lock()
-			start, payload, ok := ackWindow(s.recvPackets, s.consumedID, s.hasConsumed)
+			start, payload := ackWindow(s.recvPackets, s.consumedID, s.hasConsumed)
 			s.recvMu.Unlock()
-			if !ok {
-				continue
-			}
 
 			packet, err := marshalUDPPacket(udpAckPacket{
 				ConnectionID: s.cameraID,

@@ -45,16 +45,18 @@ type TalkAbility struct {
 	AudioConfigList     []talkAudioConfigOption `xml:"audioConfigList"`
 }
 
+// A camera may put several entries into one list element, for example
+// followVideoStream and mixAudioStream in a single audioStreamModeList.
 type talkDuplexOption struct {
-	Duplex string `xml:"duplex"`
+	Duplex []string `xml:"duplex"`
 }
 
 type talkAudioStreamMode struct {
-	AudioStreamMode string `xml:"audioStreamMode"`
+	AudioStreamMode []string `xml:"audioStreamMode"`
 }
 
 type talkAudioConfigOption struct {
-	AudioConfig TalkAudioConfig `xml:"audioConfig"`
+	AudioConfig []TalkAudioConfig `xml:"audioConfig"`
 }
 
 type talkAbilityBody struct {
@@ -86,7 +88,6 @@ type TalkSession struct {
 	mu              sync.Mutex
 	closed          bool
 	closeOnce       sync.Once
-	seq             uint16
 }
 
 // SampleRate returns the audio sample rate required by the camera.
@@ -116,12 +117,12 @@ func (s *TalkSession) WriteADPCMBlock(_ context.Context, block []byte) error {
 		return fmt.Errorf("unexpected adpcm block size %d, want %d", len(block), s.bytesPerBlock)
 	}
 
-	s.seq++
-	payload := serializeTalkADPCMBlock(block, s.seq)
+	// one msg_num for the whole session, like a preview
+	payload := serializeTalkADPCMBlock(block)
 	err := s.client.writeRequest(request{
 		MsgID:     msgIDTalk,
 		ChannelID: s.channel,
-		MsgNum:    s.client.reserveMessageNumber(),
+		MsgNum:    s.msgNum,
 		Class:     classModernWithOffset,
 		Extension: s.binaryExtension,
 		Body:      payload,
@@ -217,16 +218,29 @@ func defaultTalkConfig(channel uint8, ability *TalkAbility) (TalkConfig, error) 
 	if ability == nil {
 		return TalkConfig{}, &UnsupportedTalkError{Reason: "empty talk ability"}
 	}
-	if len(ability.DuplexList) == 0 || len(ability.AudioStreamModeList) == 0 || len(ability.AudioConfigList) == 0 {
+
+	var duplexes, modes []string
+	for _, item := range ability.DuplexList {
+		duplexes = append(duplexes, item.Duplex...)
+	}
+	for _, item := range ability.AudioStreamModeList {
+		modes = append(modes, item.AudioStreamMode...)
+	}
+	var configs []TalkAudioConfig
+	for _, item := range ability.AudioConfigList {
+		configs = append(configs, item.AudioConfig...)
+	}
+
+	if len(duplexes) == 0 || len(modes) == 0 || len(configs) == 0 {
 		return TalkConfig{}, &UnsupportedTalkError{Reason: "camera returned no talk profiles"}
 	}
 
-	for _, option := range ability.AudioConfigList {
-		cfg := option.AudioConfig
+	for _, cfg := range configs {
 		if cfg.AudioType != "adpcm" {
 			continue
 		}
-		if cfg.SampleRate == 0 || cfg.LengthPerEncode == 0 {
+		// the block must hold whole bytes of two samples each
+		if cfg.SampleRate == 0 || cfg.LengthPerEncode < 2 || cfg.LengthPerEncode%2 != 0 {
 			continue
 		}
 
@@ -237,32 +251,30 @@ func defaultTalkConfig(channel uint8, ability *TalkAbility) (TalkConfig, error) 
 
 		cfg.Priority = nil
 
-		duplex := ability.DuplexList[0].Duplex
-		for _, d := range ability.DuplexList {
-			if d.Duplex == "fullDuplex" {
-				duplex = "fullDuplex"
-				break
-			}
-		}
-
-		audioMode := ability.AudioStreamModeList[0].AudioStreamMode
-		for _, m := range ability.AudioStreamModeList {
-			if m.AudioStreamMode == "speaker" {
-				audioMode = "speaker"
-				break
-			}
-		}
-
 		return TalkConfig{
-			Version:         version,
-			ChannelID:       channel,
-			Duplex:          duplex,
-			AudioStreamMode: audioMode,
+			Version:   version,
+			ChannelID: channel,
+			Duplex:    preferred(duplexes, "fullDuplex", "FDX"),
+			// mixAudioStream makes the camera send its microphone back on the
+			// talk channel as well, which nothing here uses
+			AudioStreamMode: preferred(modes, "followVideoStream"),
 			AudioConfig:     cfg,
 		}, nil
 	}
 
 	return TalkConfig{}, &UnsupportedTalkError{Reason: "camera does not advertise adpcm talk"}
+}
+
+// preferred returns the first wanted value that is offered, else the first offer.
+func preferred(offered []string, wanted ...string) string {
+	for _, w := range wanted {
+		for _, o := range offered {
+			if o == w {
+				return o
+			}
+		}
+	}
+	return offered[0]
 }
 
 func (c *Client) startTalkSession(ctx context.Context, channel uint8, cfg TalkConfig) error {
@@ -271,7 +283,7 @@ func (c *Client) startTalkSession(ctx context.Context, channel uint8, cfg TalkCo
 		return err
 	}
 
-	body, err := marshalXMLDocument(talkConfigBody{TalkConfig: &cfg})
+	body, err := marshalCameraXML(talkConfigBody{TalkConfig: &cfg})
 	if err != nil {
 		return err
 	}
@@ -341,19 +353,27 @@ func buildTalkExtension(channel uint8, binaryData bool) ([]byte, error) {
 		v := 1
 		ext.BinaryData = &v
 	}
-	return marshalXMLDocument(ext)
+	return marshalCameraXML(ext)
 }
 
-func serializeTalkADPCMBlock(block []byte, seq uint16) []byte {
+// serializeTalkADPCMBlock wraps one ADPCM block in the framing cameras use
+// for their own audio.
+func serializeTalkADPCMBlock(block []byte) []byte {
 	payloadSize := len(block) + 4
 	total := 8 + payloadSize + padLen(payloadSize)
+
+	// cameras write half the block size, not counting its 4 byte predictor
+	halfBlock := 0
+	if len(block) > 4 {
+		halfBlock = (len(block) - 4) / 2
+	}
 
 	out := make([]byte, total)
 	binary.LittleEndian.PutUint32(out[0:4], bcmediaADPCM)
 	binary.LittleEndian.PutUint16(out[4:6], uint16(payloadSize)) //#nosec G115
 	binary.LittleEndian.PutUint16(out[6:8], uint16(payloadSize)) //#nosec G115
 	binary.LittleEndian.PutUint16(out[8:10], bcmediaADPCMHeader)
-	binary.LittleEndian.PutUint16(out[10:12], seq)
+	binary.LittleEndian.PutUint16(out[10:12], uint16(halfBlock)) //#nosec G115
 	copy(out[12:], block)
 	return out
 }

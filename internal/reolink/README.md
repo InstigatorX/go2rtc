@@ -83,6 +83,19 @@ streams:
     - reolink://admin:password@192.168.1.123/main?backchannel=false
 ```
 
+### Talkback-Only Source
+
+If video and audio come from another source (for example RTSP) and the `reolink` source is only there for the speaker, switch both off. The camera is then never asked for a stream:
+
+```yaml
+streams:
+  doorbell:
+    - rtsp://admin:password@192.168.1.123/Preview_01_main
+    - reolink://admin:password@192.168.1.123/main?video=false&audio=false
+```
+
+A camera without a speaker refuses talkback. The refusal is logged at debug level and the camera is asked again at most once a minute.
+
 ## Idle Connection Management
 
 By default, `go2rtc` only dials and connects to your Reolink cameras when a client is actively watching. When the last client closes the stream, `go2rtc` waits 30 seconds (idle timeout) and then completely tears down the TCP connection to the camera, freeing up all of the camera's internal sockets and CPU resources.
@@ -94,6 +107,10 @@ If your camera's IP address changes frequently (dynamic DHCP) or if you want to 
 1. Specify the camera's UID in place of the hostname (e.g. `reolink://admin:password@9527000000000000/main`).
 2. When the stream is requested, the driver broadcasts local UDP discovery packets on ports `2015` and `2018`.
 3. The camera automatically answers, and a highly efficient, reliable P2P UDP transport layer is established on your LAN completely bypassing static IP configurations!
+
+A host is treated as a UID when it is exactly 16 letters and digits with no port. Anything else, including IPv6 addresses and host names, is dialled over TCP; add the port (`:9000`) to force TCP for a host name that happens to look like a UID.
+
+The session ends, and the stream reconnects, when the camera has been silent for 15 seconds.
 
 > [!NOTE]
 > This is a local-only feature. WAN/Remote P2P (connecting across firewalls when the camera is not on the same LAN) is not supported to ensure your IoT data is kept strictly inside your own private network.

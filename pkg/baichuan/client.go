@@ -3,12 +3,25 @@ package baichuan
 import (
 	"context"
 	"fmt"
-	"log"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+)
+
+const (
+	pingInterval         = 5 * time.Second
+	udpKeepAliveInterval = 500 * time.Millisecond
+	// idleTimeout closes a connection the camera has sent nothing on. Any
+	// message counts, so a camera that ignores pings but keeps streaming stays
+	// connected.
+	idleTimeout = 20 * time.Second
+	// writeTimeout bounds a TCP write to a camera that stopped reading.
+	writeTimeout = 10 * time.Second
+	// dropLogInterval limits how often dropped messages are reported.
+	dropLogInterval = 5 * time.Second
 )
 
 // Client is a Baichuan connection that supports TCP and local UID/UDP transport.
@@ -42,6 +55,8 @@ type Client struct {
 	closeOnce sync.Once
 	closeErr  closeState
 	wg        sync.WaitGroup
+
+	lastRecv atomic.Int64 // unix nanoseconds of the last message received
 
 	keepAliveOnce sync.Once
 }
@@ -89,10 +104,12 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	client := &Client{
-		cfg:           cfg,
-		transport:     transport,
-		isUDP:         isUDP,
-		mode:          EncryptionNone,
+		cfg:       cfg,
+		transport: transport,
+		isUDP:     isUDP,
+		// AES is the default until the camera names something else in its
+		// nonce reply; login itself never goes above BC (see cipherFor).
+		mode:          EncryptionAES,
 		binaryMsgNums: make(map[uint16]struct{}),
 		binaryOrder:   make([]uint16, 0, 64),
 		pending:       make(map[pendingKey]chan *Message),
@@ -100,13 +117,24 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		closed:        make(chan struct{}),
 	}
 
+	client.lastRecv.Store(time.Now().UnixNano())
+
 	client.wg.Add(1)
 	go client.readLoop()
 	return client, nil
 }
 
+func (c *Client) logf(format string, args ...any) {
+	if c.cfg.Logf != nil {
+		c.cfg.Logf(format, args...)
+	}
+}
+
 func (c *Client) readLoop() {
 	defer c.wg.Done()
+
+	var dropped int
+	var dropLogged time.Time
 
 	for {
 		msg, err := c.readMessage()
@@ -115,14 +143,30 @@ func (c *Client) readLoop() {
 			return
 		}
 
+		c.lastRecv.Store(time.Now().UnixNano())
+
+		// Battery cameras ask whether the client is still there and end the
+		// session when nobody answers.
+		if msg.Header.MsgID == msgIDUDPKeepAlive && msg.Header.ResponseCode == 0 {
+			_ = c.writeRequest(request{
+				MsgID:        msgIDUDPKeepAlive,
+				ChannelID:    msg.Header.ChannelID,
+				StreamType:   msg.Header.StreamType,
+				MsgNum:       msg.Header.MsgNum,
+				Class:        classModernWithOffset,
+				ResponseCode: 200,
+			})
+		}
+
 		c.pendingMu.Lock()
 		respCh := c.pending[pendingKey{msgID: msg.Header.MsgID, msgNum: msg.Header.MsgNum}]
 		c.pendingMu.Unlock()
 		if respCh != nil {
+			// Only the first message is the response. A preview keeps sending
+			// media under the same msg_num, which subscribers receive below.
 			select {
 			case respCh <- msg:
 			default:
-				log.Printf("[baichuan] WARNING: pending response channel full, message dropped (msgID=%d, msgNum=%d)", msg.Header.MsgID, msg.Header.MsgNum)
 			}
 		}
 
@@ -136,8 +180,14 @@ func (c *Client) readLoop() {
 			select {
 			case ch <- msg:
 			default:
-				log.Printf("[baichuan] WARNING: subscriber channel full, message dropped (msgID=%d, msgNum=%d, size=%d)", msg.Header.MsgID, msg.Header.MsgNum, len(msg.Payload))
+				dropped++
 			}
+		}
+
+		if dropped > 0 && time.Since(dropLogged) > dropLogInterval {
+			c.logf("subscriber queue full, dropped %d messages (last msgID=%d)", dropped, msg.Header.MsgID)
+			dropped = 0
+			dropLogged = time.Now()
 		}
 	}
 }
@@ -177,9 +227,8 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	nonceResp, err := c.sendRequest(ctx, request{
-		MsgID:   msgIDLogin,
-		Class:   classLegacy,
-		ForceBC: true,
+		MsgID: msgIDLogin,
+		Class: classLegacy,
 	})
 	if err != nil {
 		return fmt.Errorf("request nonce: %w", err)
@@ -211,19 +260,12 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	if _, err := c.sendRequest(ctx, request{
-		MsgID:   msgIDLogin,
-		Class:   classModernWithOffset,
-		Body:    loginXML,
-		ForceBC: true,
+		MsgID: msgIDLogin,
+		Class: classModernWithOffset,
+		Body:  loginXML,
 	}); err != nil {
 		return fmt.Errorf("login failed: %w", err)
 	}
-
-	c.stateMu.Lock()
-	if c.hasAESKey {
-		c.mode = EncryptionAES
-	}
-	c.stateMu.Unlock()
 
 	c.loggedIn = true
 
@@ -238,41 +280,27 @@ func (c *Client) Login(ctx context.Context) error {
 func (c *Client) keepAliveLoop() {
 	defer c.wg.Done()
 
-	interval := 5 * time.Second
+	interval, msgID := pingInterval, uint32(msgIDPing)
 	if c.isUDP {
-		interval = 500 * time.Millisecond
+		interval, msgID = udpKeepAliveInterval, msgIDUDPKeepAlive
 	}
 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	consecutiveFailures := 0
-
 	for {
 		select {
 		case <-ticker.C:
-			if c.isUDP {
-				_ = c.sendNoReply(request{
-					MsgID: msgIDUDPKeepAlive,
-					Class: classModernWithOffset,
-				})
-			} else {
-				pingCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-				_, err := c.sendRequest(pingCtx, request{
-					MsgID: msgIDPing,
-					Class: classModernWithOffset,
-				})
-				cancel()
-				if err != nil {
-					consecutiveFailures++
-					if consecutiveFailures >= 3 {
-						c.shutdown(fmt.Errorf("ping failed 3 consecutive times: %w", err))
-						return
-					}
-				} else {
-					consecutiveFailures = 0
-				}
+			// The reply only matters as traffic: a camera that answers with an
+			// error status, or keeps streaming without answering, is alive.
+			if idle := time.Since(time.Unix(0, c.lastRecv.Load())); idle > idleTimeout {
+				c.shutdown(fmt.Errorf("no data from camera for %s", idle.Round(time.Second)))
+				return
 			}
+			_ = c.sendNoReply(request{
+				MsgID: msgID,
+				Class: classModernWithOffset,
+			})
 		case <-c.closed:
 			return
 		}
@@ -377,20 +405,18 @@ func (c *Client) StartPreview(ctx context.Context, channel uint8, stream Stream)
 					continue
 				}
 
-				parsed, err := parser.Append(msg.Payload)
+				// The extension declares binaryData on the first message of a
+				// media packet, which lets the parser drop a packet that lost
+				// one of its messages instead of gluing the next one onto it.
+				startsPacket := msg.ExtensionMeta != nil && msg.ExtensionMeta.BinaryData != nil &&
+					*msg.ExtensionMeta.BinaryData == 1
+
+				// The parser recovers on its own: after bad bytes it waits for
+				// the next packet start, so an error costs frames, not the
+				// connection.
+				parsed, err := parser.AppendMessage(msg.Payload, startsPacket)
 				if err != nil {
-					xmlSnippet := msg.XML
-					if len(xmlSnippet) > 160 {
-						xmlSnippet = xmlSnippet[:160]
-					}
-					prefixLen := len(msg.Payload)
-					if prefixLen > 32 {
-						prefixLen = 32
-					}
-					// Reset the parser and continue instead of killing the connection.
-					// This allows recovery from occasional corrupt/unexpected bytes.
-					parser = MediaParser{}
-					continue
+					c.logf("bcmedia: %v", err)
 				}
 
 				for _, packet := range parsed {
@@ -494,8 +520,16 @@ func (c *Client) writeRequest(req request) error {
 
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
-	_, err := c.transport.Write(payload)
-	return err
+
+	if conn, ok := c.transport.(net.Conn); ok {
+		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	}
+	if _, err := c.transport.Write(payload); err != nil {
+		// a failed or partial write leaves the message framing broken
+		c.shutdown(err)
+		return err
+	}
+	return nil
 }
 
 func (c *Client) reserveMessageNumber() uint16 {
@@ -506,12 +540,22 @@ func (c *Client) reserveMessageNumber() uint16 {
 	return msgNum
 }
 
-func (c *Client) snapshotCipher() (EncryptionMode, [16]byte, bool) {
+// cipherFor returns the cipher for a message. Login is exchanged before both
+// sides hold the AES key, so it never goes above the BC cipher.
+func (c *Client) cipherFor(msgID uint32) (EncryptionMode, [16]byte, bool) {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
-	return c.mode, c.aesKey, c.hasAESKey
+
+	mode := c.mode
+	if mode == EncryptionAES && (msgID == msgIDLogin || !c.hasAESKey) {
+		mode = EncryptionBC
+	}
+	return mode, c.aesKey, c.hasAESKey
 }
 
+// setNegotiatedEncryption stores the cipher the camera chose in its nonce
+// reply. It stays in force for the whole session: a camera that answers 0x01
+// never switches to AES.
 func (c *Client) setNegotiatedEncryption(code uint16) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
@@ -519,9 +563,9 @@ func (c *Client) setNegotiatedEncryption(code uint16) {
 	switch byte(code) { //#nosec G115
 	case 0x00:
 		c.mode = EncryptionNone
-	case 0x01, 0x12:
+	case 0x01:
 		c.mode = EncryptionBC
-	case 0x02, 0x03:
+	default: // 0x02, 0x03, 0x12
 		c.mode = EncryptionAES
 	}
 }

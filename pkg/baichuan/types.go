@@ -101,6 +101,9 @@ type Config struct {
 	Username string
 	Password string
 	Timeout  time.Duration
+	// Logf, when set, receives diagnostics such as dropped or undecodable
+	// media. It is called from the connection's goroutines.
+	Logf func(format string, args ...any)
 }
 
 func (c Config) normalized() Config {

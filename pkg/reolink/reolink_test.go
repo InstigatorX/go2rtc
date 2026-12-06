@@ -147,5 +147,3 @@ func TestStartReturnsNilWhenClosed(t *testing.T) {
 		t.Fatalf("Start() did not return after Close()")
 	}
 }
-
-

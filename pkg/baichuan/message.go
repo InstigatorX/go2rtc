@@ -16,8 +16,13 @@ type request struct {
 	Extension  []byte
 	Body       []byte
 	Binary     bool
-	ForceBC    bool
+	// ResponseCode is only set when answering a message the camera sent.
+	ResponseCode uint16
 }
+
+// maxBodyLen rejects a length field that can only come from a corrupt or
+// desynchronised stream. Media messages are tens of kilobytes.
+const maxBodyLen = 16 << 20
 
 type pendingKey struct {
 	msgID  uint32
@@ -71,6 +76,10 @@ func (c *Client) readMessage() (*Message, error) {
 		header.PayloadOffset = binary.LittleEndian.Uint32(offsetBuf)
 	}
 
+	if header.BodyLen > maxBodyLen {
+		return nil, fmt.Errorf("implausible baichuan body length %d", header.BodyLen)
+	}
+
 	body := make([]byte, header.BodyLen)
 	if _, err := io.ReadFull(c.transport, body); err != nil {
 		return nil, err
@@ -80,7 +89,7 @@ func (c *Client) readMessage() (*Message, error) {
 		c.setNegotiatedEncryption(header.ResponseCode)
 	}
 
-	mode, aesKey, hasAESKey := c.snapshotCipher()
+	mode, aesKey, hasAESKey := c.cipherFor(header.MsgID)
 
 	extLen := uint32(0)
 	if header.HasPayloadOffset() && header.PayloadOffset > 0 {
@@ -155,10 +164,7 @@ func (c *Client) readMessage() (*Message, error) {
 }
 
 func (c *Client) encodeRequest(req request) []byte {
-	mode, aesKey, hasAESKey := c.snapshotCipher()
-	if req.ForceBC {
-		mode = EncryptionBC
-	}
+	mode, aesKey, hasAESKey := c.cipherFor(req.MsgID)
 
 	extension := append([]byte(nil), req.Extension...)
 	body := append([]byte(nil), req.Body...)
@@ -185,7 +191,7 @@ func (c *Client) encodeRequest(req request) []byte {
 	packet[13] = req.StreamType
 	binary.LittleEndian.PutUint16(packet[14:16], req.MsgNum)
 
-	responseCode := uint16(0)
+	responseCode := req.ResponseCode
 	if req.Class == classLegacy && req.MsgID == msgIDLogin && len(body) == 0 {
 		// Header-only legacy login is the nonce request and uses the special marker
 		// seen in the official client / reolink_aio implementation.

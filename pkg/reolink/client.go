@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -17,6 +19,13 @@ import (
 )
 
 var Log = zerolog.Nop()
+
+const (
+	// talkRetryDelay is the pause after a talk setup that failed in passing,
+	// talkUnsupportedDelay after the camera said it will not do talkback.
+	talkRetryDelay       = 10 * time.Second
+	talkUnsupportedDelay = time.Minute
+)
 
 type Client struct {
 	core.Listener
@@ -34,8 +43,12 @@ type Client struct {
 	receivers []*core.Receiver
 	sender    *core.Sender
 
-	reader *baichuan.MediaReader
-	cancel context.CancelFunc
+	// mu guards reader and done, which Start and Close touch from
+	// different goroutines
+	mu        sync.Mutex
+	reader    *baichuan.MediaReader
+	done      chan struct{}
+	closeOnce sync.Once
 
 	talkSession *baichuan.TalkSession
 	talkEncoder *baichuan.ADPCMEncoder
@@ -44,7 +57,11 @@ type Client struct {
 	recv int
 	send int
 
-	probeIFrame *baichuan.MediaPacket
+	// probeBuf holds what Probe read from the keyframe on, for Start to replay
+	probeBuf      []baichuan.MediaPacket
+	probeBufBytes int
+	// rawAAC is set when the camera sends AAC frames without ADTS headers
+	rawAAC bool
 
 	videoTimestamps timestampUnwrapper
 	videoRTP        rtpTimestampGuard
@@ -53,15 +70,18 @@ type Client struct {
 	audioRTP     rtpTimestampGuard
 	adpcmDecoder *baichuan.ADPCMDecoder
 
-	baseTicks      uint64
-	baseTime       time.Time
-	baseSet        bool
-	lastVideoUS    uint64
+	baseTicks   uint64
+	baseTime    time.Time
+	baseSet     bool
+	lastVideoUS uint64
 
 	talkMu    sync.Mutex
 	talkTimer *time.Timer
 	talkSetup bool
-	closed    bool
+	// talkRetryAt holds off the next attempt after a failed talk setup, so a
+	// camera that refuses is not asked again for every audio packet
+	talkRetryAt time.Time
+	closed      bool
 
 	lastWriteTime time.Time
 }
@@ -98,18 +118,25 @@ func Dial(rawURL string) (*Client, error) {
 	}
 
 	host := u.Hostname()
-	if strings.Contains(host, ".") || host == "localhost" {
-		cfg.Host = host
-	} else if len(host) >= 15 { // UID usually long
+	if host == "" {
+		return nil, errors.New("reolink: host or UID is missing")
+	}
+
+	if portStr := u.Port(); portStr != "" {
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("reolink: invalid port %q", portStr)
+		}
+		cfg.Port = p
+		cfg.Host = host // a UID is never followed by a port
+	} else if isUID(host) {
 		cfg.UID = host
 	} else {
 		cfg.Host = host
 	}
 
-	if portStr := u.Port(); portStr != "" {
-		if p, err := strconv.Atoi(portStr); err == nil {
-			cfg.Port = p
-		}
+	cfg.Logf = func(format string, args ...any) {
+		c.logDebug("baichuan: "+format, args...)
 	}
 
 	// parsing stream name
@@ -124,9 +151,11 @@ func Dial(rawURL string) (*Client, error) {
 	// channel
 	c.channel = 0
 	if chStr := u.Query().Get("channel"); chStr != "" {
-		if ch, err := strconv.Atoi(chStr); err == nil {
-			c.channel = uint8(ch)
+		ch, err := strconv.ParseUint(chStr, 10, 8)
+		if err != nil {
+			return nil, fmt.Errorf("reolink: invalid channel %q", chStr)
 		}
+		c.channel = uint8(ch)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), core.ConnDialTimeout)
@@ -147,6 +176,52 @@ func Dial(rawURL string) (*Client, error) {
 	return c, nil
 }
 
+// isUID tells a camera UID from a host name. A UID is 16 letters and digits
+// (the README example is 9527000000000000); anything with a dot or a colon,
+// and anything of another length, is an address.
+func isUID(host string) bool {
+	if len(host) != 16 || net.ParseIP(host) != nil {
+		return false
+	}
+	digits := 0
+	for _, r := range host {
+		switch {
+		case r >= '0' && r <= '9':
+			digits++
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+		default:
+			return false
+		}
+	}
+	return digits > 0
+}
+
+// doneCh is closed by Close. It is created on demand so a zero Client works.
+func (c *Client) doneCh() chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done == nil {
+		c.done = make(chan struct{})
+	}
+	return c.done
+}
+
+func (c *Client) setReader(reader *baichuan.MediaReader) {
+	c.mu.Lock()
+	c.reader = reader
+	c.mu.Unlock()
+}
+
+// takeReader hands over the preview reader, leaving none behind, so it is
+// stopped exactly once.
+func (c *Client) takeReader() *baichuan.MediaReader {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	reader := c.reader
+	c.reader = nil
+	return reader
+}
+
 func (c *Client) Close() error {
 	c.talkMu.Lock()
 	c.closed = true
@@ -157,14 +232,16 @@ func (c *Client) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), core.ConnDialTimeout)
 		_ = c.talkSession.Close(ctx)
 		cancel()
+		c.talkSession = nil
 	}
 	c.talkMu.Unlock()
 
-	if c.cancel != nil {
-		c.cancel()
-	}
-	if c.reader != nil {
-		c.reader.Close()
+	done := c.doneCh()
+	c.closeOnce.Do(func() { close(done) })
+
+	// stopping the preview is what makes the camera release the stream
+	if reader := c.takeReader(); reader != nil {
+		reader.Close()
 	}
 	if c.bc != nil {
 		return c.bc.Close()
@@ -186,7 +263,7 @@ func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Rece
 			defer c.talkMu.Unlock()
 
 			if c.talkSession == nil {
-				if !c.talkSetup {
+				if !c.talkSetup && !time.Now().Before(c.talkRetryAt) {
 					c.talkSetup = true
 					go func() {
 						c.talkMu.Lock()
@@ -196,7 +273,15 @@ func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Rece
 							return
 						}
 						if err := c.SetupBackchannel(); err != nil {
-							c.logDebugErr(err, "lazy talkback initialization failed")
+							// A camera without a speaker refuses every time, and
+							// audio keeps arriving at 50 packets a second.
+							delay := talkRetryDelay
+							var unsupported *baichuan.UnsupportedTalkError
+							if errors.As(err, &unsupported) {
+								delay = talkUnsupportedDelay
+							}
+							c.talkRetryAt = time.Now().Add(delay)
+							c.logDebugErr(err, "talkback setup failed, next attempt in %s", delay)
 							return
 						}
 						c.pcmBuf = c.pcmBuf[:0]

@@ -73,7 +73,7 @@ func TestMediaParserAACVariants(t *testing.T) {
 		magic uint32
 	}{
 		{name: "bw50", magic: bcmediaAAC},
-		{name: "bw51", magic: bcmediaAACV2},
+		{name: "bw51", magic: bcmediaAAC + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -158,5 +158,173 @@ func TestMediaParserADPCMNoTimestamp(t *testing.T) {
 	}
 	if !bytes.Equal(packets[0].Data, payload) {
 		t.Fatalf("packet.Data = %v, want %v", packets[0].Data, payload)
+	}
+}
+
+func testVideoPacket(iframe bool, extra []byte, nal []byte) []byte {
+	magic := uint32(bcmediaPFrameMin)
+	if iframe {
+		magic = bcmediaIFrameMin
+	}
+	b := make([]byte, 24)
+	binary.LittleEndian.PutUint32(b[0:], magic)
+	copy(b[4:], "H264")
+	binary.LittleEndian.PutUint32(b[8:], uint32(len(nal)))
+	binary.LittleEndian.PutUint32(b[12:], uint32(len(extra)))
+	binary.LittleEndian.PutUint32(b[16:], 1234)
+	b = append(b, extra...)
+	return append(b, nal...)
+}
+
+func testAudioPacket(magic uint32, data []byte) []byte {
+	b := make([]byte, 8)
+	binary.LittleEndian.PutUint32(b[0:], magic)
+	binary.LittleEndian.PutUint16(b[4:], uint16(len(data)))
+	binary.LittleEndian.PutUint16(b[6:], uint16(len(data)))
+	return append(b, data...)
+}
+
+func padTo8(b []byte, fill byte) []byte {
+	for len(b)%8 != 0 {
+		b = append(b, fill)
+	}
+	return b
+}
+
+// Length fields come off the wire. None of them may crash or stall the parser.
+func TestMediaParserRejectsBadLengths(t *testing.T) {
+	shortADPCM := testAudioPacket(bcmediaADPCM, []byte{0x00, 0x01})
+	shortADPCM = append(shortADPCM, make([]byte, 8)...)
+
+	hugeVideo := testVideoPacket(false, nil, nil)
+	binary.LittleEndian.PutUint32(hugeVideo[8:], 0xFFFFFFF0)
+
+	hugeHeader := testVideoPacket(true, nil, nil)
+	binary.LittleEndian.PutUint32(hugeHeader[12:], 0xFFFFFFF0)
+
+	for name, raw := range map[string][]byte{
+		"adpcm shorter than its own header": shortADPCM,
+		"video payload of 4 GB":             hugeVideo,
+		"video header of 4 GB":              hugeHeader,
+	} {
+		var parser MediaParser
+		packets, err := parser.Append(raw)
+		if err == nil || len(packets) != 0 {
+			t.Errorf("%s: Append() = (%d packets, %v), want an error", name, len(packets), err)
+		}
+		if len(parser.buf) != 0 {
+			t.Errorf("%s: parser kept %d bytes", name, len(parser.buf))
+		}
+	}
+}
+
+// Older firmware packs packets back to back, each padded to 8 bytes.
+func TestMediaParserPackedPackets(t *testing.T) {
+	nal := []byte{0, 0, 0, 1, 0x41, 1, 2} // 7 bytes, so padding is needed
+	var raw []byte
+	raw = append(raw, padTo8(testVideoPacket(false, nil, nal), 0)...)
+	raw = append(raw, padTo8(testAudioPacket(bcmediaAAC, []byte{1, 2, 3}), 0xEE)...) // padding need not be zero
+	raw = append(raw, padTo8(testVideoPacket(false, nil, nal), 0)...)
+
+	// fed in pieces, to cross every boundary
+	for _, step := range []int{1, 5, 13, len(raw)} {
+		var parser MediaParser
+		var kinds []MediaPacketKind
+		for pos := 0; pos < len(raw); pos += step {
+			packets, err := parser.Append(raw[pos:min(pos+step, len(raw))])
+			if err != nil {
+				t.Fatalf("step %d: Append() error = %v", step, err)
+			}
+			for _, packet := range packets {
+				kinds = append(kinds, packet.Kind)
+			}
+		}
+		want := []MediaPacketKind{MediaPacketPFrame, MediaPacketAAC, MediaPacketPFrame}
+		if len(kinds) != len(want) || kinds[0] != want[0] || kinds[1] != want[1] || kinds[2] != want[2] {
+			t.Fatalf("step %d: packets = %v, want %v", step, kinds, want)
+		}
+	}
+}
+
+// Newer cameras start every packet in its own message and leave filler behind
+// it. The filler is not an error and must not cost the next packet.
+func TestMediaParserFillerAfterPacket(t *testing.T) {
+	nal := []byte{0, 0, 0, 1, 0x41, 1, 2}
+	filler := []byte{0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD, 0xBE, 0xEF, 0xDE, 0xAD}
+
+	var parser MediaParser
+	for i := 0; i < 4; i++ {
+		// 0, 4, 8 and 12 bytes: none, too little to judge, and plainly filler
+		message := append(testVideoPacket(false, nil, nal), filler[:i*4]...)
+		packets, err := parser.AppendMessage(message, true)
+		if err != nil {
+			t.Fatalf("message %d: AppendMessage() error = %v", i, err)
+		}
+		if len(packets) != 1 {
+			t.Fatalf("message %d: packets = %d, want 1", i, len(packets))
+		}
+	}
+}
+
+// A packet that lost one of its messages must be dropped, not completed with
+// the bytes of the packet that follows it.
+func TestMediaParserDropsIncompletePacket(t *testing.T) {
+	keyframe := testVideoPacket(true, make([]byte, 8), bytes.Repeat([]byte{0x65}, 300))
+	next := testVideoPacket(false, nil, []byte{0, 0, 0, 1, 0x41, 9, 9, 9})
+
+	var parser MediaParser
+	if packets, err := parser.AppendMessage(keyframe[:100], true); err != nil || len(packets) != 0 {
+		t.Fatalf("first message = (%d packets, %v), want (0, nil)", len(packets), err)
+	}
+	// the continuation never arrives; the next packet starts
+
+	packets, err := parser.AppendMessage(next, true)
+	if err == nil {
+		t.Fatal("the lost packet was not reported")
+	}
+	if len(packets) != 1 || packets[0].Kind != MediaPacketPFrame || !bytes.Equal(packets[0].Data, next[24:]) {
+		t.Fatalf("packets after the loss = %+v, want the intact P frame", packets)
+	}
+}
+
+// After bytes that are no packet, parsing resumes at the next message that
+// begins with one, and nothing in between is mistaken for data.
+func TestMediaParserResumesAtNextPacket(t *testing.T) {
+	good := testVideoPacket(false, nil, []byte{0, 0, 0, 1, 0x41, 1, 2, 3})
+
+	var parser MediaParser
+	if _, err := parser.AppendMessage([]byte("this is not a media packet"), false); err == nil {
+		t.Fatal("garbage at the start of the stream was not reported")
+	}
+	if packets, err := parser.AppendMessage([]byte("neither is this"), false); err != nil || len(packets) != 0 {
+		t.Fatalf("while waiting for a packet = (%d packets, %v), want (0, nil)", len(packets), err)
+	}
+	packets, err := parser.AppendMessage(good, false)
+	if err != nil || len(packets) != 1 {
+		t.Fatalf("next packet = (%d packets, %v), want (1, nil)", len(packets), err)
+	}
+}
+
+// The first digit of a magic is the channel: a second lens sends "11wb".
+func TestMediaParserChannelDigitAndInfoLength(t *testing.T) {
+	adpcm := testAudioPacket(bcmediaADPCM+1, []byte{0x00, 0x01, 0x02, 0x00, 1, 2, 3, 4, 5, 6, 7, 8})
+
+	info := make([]byte, 40) // longer than the 32 bytes of the usual header
+	binary.LittleEndian.PutUint32(info[0:], bcmediaInfoV1)
+	binary.LittleEndian.PutUint32(info[4:], 40)
+	binary.LittleEndian.PutUint32(info[8:], 1920)
+	binary.LittleEndian.PutUint32(info[12:], 1080)
+	info[17] = 25
+
+	var parser MediaParser
+	packets, err := parser.Append(append(info, adpcm...))
+	if err != nil || len(packets) != 2 {
+		t.Fatalf("Append() = (%d packets, %v), want (2, nil)", len(packets), err)
+	}
+	if packets[0].Width != 1920 || packets[0].Height != 1080 || packets[0].FPS != 25 {
+		t.Fatalf("info = %+v", packets[0])
+	}
+	if packets[1].Kind != MediaPacketADPCM || len(packets[1].Data) != 8 {
+		t.Fatalf("adpcm = %+v", packets[1])
 	}
 }

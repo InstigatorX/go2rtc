@@ -11,20 +11,20 @@ func TestDefaultTalkConfigSelectsADPCMProfile(t *testing.T) {
 	cfg, err := defaultTalkConfig(2, &TalkAbility{
 		Version: "1.1",
 		DuplexList: []talkDuplexOption{
-			{Duplex: "FDX"},
+			{Duplex: []string{"FDX"}},
 		},
 		AudioStreamModeList: []talkAudioStreamMode{
-			{AudioStreamMode: "followVideoStream"},
+			{AudioStreamMode: []string{"followVideoStream", "mixAudioStream"}},
 		},
 		AudioConfigList: []talkAudioConfigOption{
 			{
-				AudioConfig: TalkAudioConfig{
+				AudioConfig: []TalkAudioConfig{{
 					AudioType:       "adpcm",
 					SampleRate:      16000,
 					SamplePrecision: 16,
 					LengthPerEncode: 1016,
 					SoundTrack:      "mono",
-				},
+				}},
 			},
 		},
 	})
@@ -47,8 +47,7 @@ func TestSerializeTalkADPCMBlock(t *testing.T) {
 	t.Parallel()
 
 	block := []byte{0x34, 0x12, 0x05, 0x00, 0xaa, 0xbb, 0xcc, 0xdd}
-	const seq uint16 = 0x1234
-	payload := serializeTalkADPCMBlock(block, seq)
+	payload := serializeTalkADPCMBlock(block)
 
 	if got, want := binary.LittleEndian.Uint32(payload[0:4]), uint32(bcmediaADPCM); got != want {
 		t.Fatalf("magic = %#x, want %#x", got, want)
@@ -59,8 +58,8 @@ func TestSerializeTalkADPCMBlock(t *testing.T) {
 	if got, want := binary.LittleEndian.Uint16(payload[8:10]), uint16(bcmediaADPCMHeader); got != want {
 		t.Fatalf("header magic = %#x, want %#x", got, want)
 	}
-	if got, want := binary.LittleEndian.Uint16(payload[10:12]), seq; got != want {
-		t.Fatalf("seq = %#x, want %#x", got, want)
+	if got, want := binary.LittleEndian.Uint16(payload[10:12]), uint16((len(block)-4)/2); got != want {
+		t.Fatalf("half block size = %d, want %d", got, want)
 	}
 }
 

@@ -4,14 +4,22 @@ import (
 	"encoding/binary"
 	"encoding/xml"
 	"fmt"
-	"math"
-	"sort"
 )
 
 const (
 	udpMagicDiscovery = 0x2A87CF3A
 	udpMagicAck       = 0x2A87CF20
 	udpMagicData      = 0x2A87CF10
+
+	// udpAckNone is the packet id of an ack sent before anything arrived.
+	udpAckNone = 0xFFFFFFFF
+	// udpRecvWindow is how far ahead of the next expected packet a data
+	// packet may be and still be kept. It also bounds the ack bitmap, which
+	// has to fit into one datagram.
+	udpRecvWindow = 1024
+	// udpSendWindow is how many unacknowledged packets may pile up before
+	// the camera is considered gone.
+	udpSendWindow = 1024
 )
 
 type udpPacket interface {
@@ -46,6 +54,7 @@ type udpP2PEnvelope struct {
 	C2DC    *udpC2DC       `xml:"C2D_C,omitempty"`
 	D2CCR   *udpD2CCR      `xml:"D2C_C_R,omitempty"`
 	C2DDisc *udpDisconnect `xml:"C2D_DISC,omitempty"`
+	C2DHB   *udpDisconnect `xml:"C2D_HB,omitempty"`
 	D2CDisc *udpDisconnect `xml:"D2C_DISC,omitempty"`
 }
 
@@ -67,6 +76,7 @@ type udpD2CCR struct {
 	DID int32 `xml:"did"`
 }
 
+// udpDisconnect names a session. Heartbeats carry the same two ids.
 type udpDisconnect struct {
 	CID int32 `xml:"cid"`
 	DID int32 `xml:"did"`
@@ -195,23 +205,14 @@ func udpCRC32(buf []byte) uint32 {
 	return crc
 }
 
+// contiguousPayloads removes and returns the payloads that continue the
+// stream. A session starts at packet 0, whichever packet arrives first.
 func contiguousPayloads(store map[uint32][]byte, consumed *uint32, hasConsumed *bool) [][]byte {
 	results := make([][]byte, 0)
-	if len(store) == 0 {
-		return results
-	}
 
-	var next uint32
+	next := uint32(0)
 	if *hasConsumed {
 		next = *consumed + 1
-	} else {
-		minID := uint32(math.MaxUint32)
-		for id := range store {
-			if id < minID {
-				minID = id
-			}
-		}
-		next = minID
 	}
 
 	for {
@@ -229,46 +230,35 @@ func contiguousPayloads(store map[uint32][]byte, consumed *uint32, hasConsumed *
 	return results
 }
 
-func ackWindow(store map[uint32][]byte, consumed uint32, hasConsumed bool) (uint32, []byte, bool) {
-	if !hasConsumed {
-		return 0, nil, false
+// ackWindow describes what has arrived: the id of the last packet delivered in
+// order (udpAckNone before the first one) and one byte for each packet after
+// it, 1 when that packet is already held. Packets behind the window are stale
+// retransmits and are removed from the store.
+func ackWindow(store map[uint32][]byte, consumed uint32, hasConsumed bool) (uint32, []byte) {
+	next := uint32(0)
+	if hasConsumed {
+		next = consumed + 1
 	}
 
-	start := consumed
-	for {
-		if _, ok := store[start+1]; !ok {
-			break
-		}
-		start++
-	}
-
-	keys := make([]uint32, 0, len(store))
-	for k := range store {
-		if k <= start {
-			delete(store, k)
+	var span uint32
+	for id := range store {
+		// distance in sequence space, so the comparison survives a wrap
+		d := id - next
+		if d >= udpRecvWindow {
+			delete(store, id)
 			continue
 		}
-		keys = append(keys, k)
-	}
-	if len(keys) == 0 {
-		return start, nil, true
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
-	end := keys[len(keys)-1]
-
-	// end-start would underflow to ~4G and make() would OOM
-	if end <= start {
-		return start, nil, true
-	}
-
-	payload := make([]byte, 0, end-start)
-	for id := start + 1; id <= end; id++ {
-		if _, ok := store[id]; ok {
-			payload = append(payload, 1)
-		} else {
-			payload = append(payload, 0)
+		if d+1 > span {
+			span = d + 1
 		}
 	}
+	if span == 0 {
+		return next - 1, nil
+	}
 
-	return start, payload, true
+	payload := make([]byte, span)
+	for id := range store {
+		payload[id-next] = 1
+	}
+	return next - 1, payload
 }

@@ -42,11 +42,11 @@ type uidSession struct {
 	hasConsumed bool
 }
 
-// udpSent is a data packet the camera has not acknowledged yet.
 // udpSilenceLimit ends a session the camera has sent nothing on. A variable
 // only so that tests can shorten it.
 var udpSilenceLimit = 15 * time.Second
 
+// udpSent is a data packet the camera has not acknowledged yet.
 type udpSent struct {
 	packet []byte
 	sentAt time.Time

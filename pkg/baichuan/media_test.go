@@ -383,10 +383,14 @@ func TestMediaParserResyncsInsideMessage(t *testing.T) {
 	}
 	size := len(frame(1))
 
-	// two packets in one message show the parser how this camera works
+	// several packets in one message show the parser how this camera works
 	var parser MediaParser
-	if packets, err := parser.AppendMessage(append(frame(8), frame(9)...), false); err != nil || len(packets) != 2 {
-		t.Fatalf("packed message = (%d packets, %v), want (2, nil)", len(packets), err)
+	var packed []byte
+	for i := 0; i <= packedAfter; i++ {
+		packed = append(packed, frame(9)...)
+	}
+	if packets, err := parser.AppendMessage(packed, false); err != nil || len(packets) != packedAfter+1 {
+		t.Fatalf("packed message = (%d packets, %v), want (%d, nil)", len(packets), err, packedAfter+1)
 	}
 	parser.Gap()
 
@@ -430,5 +434,48 @@ func TestMediaParserIgnoresFrameHeaderInFiller(t *testing.T) {
 	packets, err := parser.AppendMessage(next, true)
 	if err != nil || len(packets) != 1 || !bytes.Equal(packets[0].Data, next[24:]) {
 		t.Fatalf("packet after the loss = (%+v, %v), want the intact P frame", packets, err)
+	}
+}
+
+// A camera that packs packets may lose a message before the parser has seen
+// how it works. The stream must still come back, a little later.
+func TestMediaParserResyncsOnUnknownCameraEventually(t *testing.T) {
+	frame := padTo8(testVideoPacket(false, nil, bytes.Repeat([]byte{0x41}, 1000)), 0)
+
+	var parser MediaParser
+	parser.Gap()
+
+	// every message starts in the middle of a frame
+	message := append(append([]byte(nil), frame[500:]...), frame[:500]...)
+	var fed, got int
+	for fed = 0; fed < 2*searchAfter && got == 0; fed += len(message) {
+		packets, err := parser.AppendMessage(message, false)
+		if err != nil {
+			t.Fatalf("AppendMessage() error = %v", err)
+		}
+		got += len(packets)
+	}
+	if got == 0 {
+		t.Fatalf("no packet after %d bytes", fed)
+	}
+	if fed < searchAfter {
+		t.Fatalf("searched inside messages after only %d bytes", fed)
+	}
+}
+
+// One message with two packets does not make a camera one that packs them.
+func TestMediaParserSinglePackedMessageIsNotEnough(t *testing.T) {
+	small := padTo8(testVideoPacket(false, nil, []byte{0, 0, 0, 1, 0x41, 1, 2, 3}), 0)
+	stale := testVideoPacket(false, nil, []byte{0, 0, 0, 1, 0x41, 0xEE, 0xEE, 0xEE})
+
+	var parser MediaParser
+	if packets, err := parser.AppendMessage(append(append([]byte(nil), small...), small...), true); err != nil || len(packets) != 2 {
+		t.Fatalf("two packets in a message = (%d packets, %v), want (2, nil)", len(packets), err)
+	}
+
+	parser.Gap()
+	tail := append(bytes.Repeat([]byte{0xAA}, 64), stale...)
+	if packets, err := parser.AppendMessage(tail, false); err != nil || len(packets) != 0 {
+		t.Fatalf("message with a frame header in its filler = (%d packets, %v), want (0, nil)", len(packets), err)
 	}
 }

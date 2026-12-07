@@ -603,7 +603,12 @@ func TestStartAfterDelayHasNoHole(t *testing.T) {
 func TestProbeStopsWhenBufferIsFull(t *testing.T) {
 	cam := newFakeCamera(t)
 	cam.gop = 1 << 20
-	cam.interval = 10 * time.Millisecond // full after 0.4 s of the 1 s wait
+	cam.interval = 10 * time.Millisecond
+
+	// only the full buffer ends this probe
+	old := probeAudioGrace
+	probeAudioGrace = probeTimeout
+	t.Cleanup(func() { probeAudioGrace = old })
 
 	c := dialFake(t, cam, "main")
 	if err := c.Probe(); err != nil {
@@ -612,6 +617,7 @@ func TestProbeStopsWhenBufferIsFull(t *testing.T) {
 	if len(c.probeBuf) != probeBufferFrames {
 		t.Fatalf("Probe() kept %d frames, want %d", len(c.probeBuf), probeBufferFrames)
 	}
+	time.Sleep(60 * time.Millisecond) // 6 more frames arrive
 
 	video := receive(t, c, core.KindVideo)
 	startInBackground(t, c)
@@ -777,17 +783,17 @@ func TestStartBurst(t *testing.T) {
 		return baichuan.MediaPacket{Kind: kind, Codec: "H264", Data: []byte{0, 0, 0, 1, 0x41, 1}, TimestampMicrosecs: micros, HasTimestamp: true}
 	}
 	aac := baichuan.MediaPacket{Kind: baichuan.MediaPacketAAC, Data: make([]byte, 10)}
-	// 512 samples, sent on as four packets of 160
+	// 504 samples, sent on as four packets of 160
 	adpcm := baichuan.MediaPacket{Kind: baichuan.MediaPacketADPCM, Data: make([]byte, 256)}
 
 	// two keyframes: the burst starts at the second
 	packets := []baichuan.MediaPacket{frame(true, 0), frame(false, 40_000), aac, frame(true, 80_000), aac, frame(false, 120_000)}
-	if burst := startBurst(packets); len(burst) != 3 || burst[0].TimestampMicrosecs != 80_000 {
+	if burst := startBurst(packets, true); len(burst) != 3 || burst[0].TimestampMicrosecs != 80_000 {
 		t.Fatalf("startBurst() = %d packets, want the 3 from the second keyframe on", len(burst))
 	}
 
 	// no keyframe: start with what comes next
-	if burst := startBurst([]baichuan.MediaPacket{frame(false, 0), aac}); burst != nil {
+	if burst := startBurst([]baichuan.MediaPacket{frame(false, 0), aac}, true); burst != nil {
 		t.Fatalf("burst without a keyframe = %d packets, want none", len(burst))
 	}
 
@@ -796,10 +802,10 @@ func TestStartBurst(t *testing.T) {
 	for len(packets) < startBurstFrames {
 		packets = append(packets, frame(false, 0))
 	}
-	if burst := startBurst(packets); len(burst) != startBurstFrames {
+	if burst := startBurst(packets, true); len(burst) != startBurstFrames {
 		t.Fatalf("burst of %d frames = %d packets, want all of them", startBurstFrames, len(burst))
 	}
-	if burst := startBurst(append(packets, frame(false, 0))); burst != nil {
+	if burst := startBurst(append(packets, frame(false, 0)), true); burst != nil {
 		t.Fatalf("burst of %d frames was handed out, want at most %d", len(burst), startBurstFrames)
 	}
 
@@ -808,11 +814,16 @@ func TestStartBurst(t *testing.T) {
 	for i := 0; i < startBurstAudio/4; i++ {
 		packets = append(packets, adpcm)
 	}
-	if burst := startBurst(packets); len(burst) != len(packets) {
+	if burst := startBurst(packets, true); len(burst) != len(packets) {
 		t.Fatalf("burst with %d adpcm blocks = %d packets, want all of them", startBurstAudio/4, len(burst))
 	}
-	if burst := startBurst(append(packets, adpcm)); burst != nil {
-		t.Fatalf("burst with %d adpcm blocks was handed out", len(packets))
+	packets = append(packets, adpcm)
+	if burst := startBurst(packets, true); burst != nil {
+		t.Fatalf("burst with %d adpcm blocks was handed out", len(packets)-1)
+	}
+	// audio that goes nowhere does not count
+	if burst := startBurst(packets, false); len(burst) != len(packets) {
+		t.Fatalf("burst for a source without audio = %d packets, want all %d", len(burst), len(packets))
 	}
 
 	// what Probe keeps leaves room for frames that arrive before Start
@@ -836,13 +847,23 @@ func TestReplaySetsWallClockToTheVideoTimeline(t *testing.T) {
 	for name, burst := range map[string][]baichuan.MediaPacket{
 		"in order":     {frame(true, 5_000_000), frame(false, 5_800_000), frame(false, 6_600_000)},
 		"out of order": {frame(true, 5_000_000), frame(false, 6_200_000), frame(false, 5_800_000), frame(false, 6_600_000)},
+		// the camera's clock jumps a minute; the stream it sends does not
+		"clock jump": {frame(true, 5_000_000), frame(false, 5_040_000), frame(false, 65_080_000), frame(false, 65_120_000)},
 	} {
 		c := &Client{videoEnabled: true}
 		var videoCount, audioCount int
 		c.replay(burst, &videoCount, &audioCount)
 
-		if got := time.Since(c.baseTime); got < 1600*time.Millisecond || got > 1900*time.Millisecond {
-			t.Errorf("%s: the wall clock stands at %s after a burst of 1.6s", name, got.Round(10*time.Millisecond))
+		// where the timestamps handed to consumers stand
+		video := time.Duration(c.videoRTP.last) * time.Second / 90000
+		if name == "in order" && video != 1600*time.Millisecond {
+			t.Fatalf("video timeline = %s after a burst of 1.6s", video)
+		}
+		if name == "clock jump" && video > time.Second {
+			t.Fatalf("video timeline = %s, the jump was handed on", video)
+		}
+		if wall := time.Since(c.baseTime); wall < video || wall > video+300*time.Millisecond {
+			t.Errorf("%s: the wall clock stands at %s, the video at %s", name, wall.Round(10*time.Millisecond), video)
 		}
 	}
 

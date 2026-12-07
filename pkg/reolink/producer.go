@@ -30,7 +30,6 @@ const (
 	// A source that has sent audio before gets probeAudioGraceKnown, because
 	// consumers that are already connected lose the track for good if a
 	// reconnect comes up without it.
-	probeAudioGrace      = time.Second
 	probeAudioGraceKnown = 4 * time.Second
 	// probeBufferLimit and probeBufferFrames bound what Probe keeps for Start.
 	probeBufferLimit  = 32 << 20
@@ -42,6 +41,10 @@ const (
 	startBurstFrames = 56
 	startBurstAudio  = 96
 )
+
+// probeAudioGrace is described above. A variable only so that tests can take
+// it out of the picture.
+var probeAudioGrace = time.Second
 
 func (c *Client) Probe() error {
 	c.logDebug("probing stream")
@@ -225,8 +228,9 @@ func (c *Client) dropProbeBuffer() {
 // startBurst returns what Start hands out at once: the packets Probe kept and
 // those that have queued up since, from the latest keyframe on. When that is
 // more than the queues of a consumer take, or holds no keyframe, nothing is
-// handed out and the stream begins with what arrives next.
-func startBurst(packets []baichuan.MediaPacket) []baichuan.MediaPacket {
+// handed out and the stream begins with what arrives next. withAudio says
+// whether the audio in it is sent on at all.
+func startBurst(packets []baichuan.MediaPacket, withAudio bool) []baichuan.MediaPacket {
 	start := -1
 	for i, packet := range packets {
 		if packet.Kind == baichuan.MediaPacketIFrame {
@@ -250,7 +254,7 @@ func startBurst(packets []baichuan.MediaPacket) []baichuan.MediaPacket {
 			audio += len(packet.Data)*2/160 + 1
 		}
 	}
-	if frames > startBurstFrames || audio > startBurstAudio {
+	if frames > startBurstFrames || (withAudio && audio > startBurstAudio) {
 		return nil
 	}
 	return packets
@@ -263,8 +267,9 @@ func (c *Client) replay(burst []baichuan.MediaPacket, videoCount, audioCount *in
 	}
 	if *videoCount > 0 {
 		// The burst went out in an instant but covers a stretch of the
-		// stream. The wall clock has to stand where its last frame does.
-		c.baseTime = time.Now().Add(-time.Duration(c.lastVideoUS) * time.Microsecond)
+		// stream. The wall clock has to stand where the video timeline
+		// does, which is not the camera's own after a jump of its clock.
+		c.baseTime = time.Now().Add(-time.Duration(c.guardedVideoUS()) * time.Microsecond)
 	}
 }
 
@@ -434,7 +439,7 @@ backlog:
 		pending = nil // audio that is already old helps nobody
 	}
 
-	c.replay(startBurst(pending), &videoCount, &audioCount)
+	c.replay(startBurst(pending, c.audioEnabled && !c.noAudioMedia), &videoCount, &audioCount)
 
 	for {
 		packet, ok := <-reader.Packets

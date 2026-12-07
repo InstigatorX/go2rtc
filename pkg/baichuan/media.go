@@ -25,6 +25,15 @@ const (
 	maxVideoPayload   = 32 << 20
 	maxVideoExtHeader = 1 << 20
 	maxInfoHeader     = 1 << 16
+
+	// packedAfter is how many packets have to begin in the middle of a
+	// message before a camera counts as one that packs packets; a camera
+	// that does not may still put two in a message now and then.
+	packedAfter = 3
+	// searchAfter is how much a lost parser drops before it searches inside
+	// messages even on a camera not known to pack. One that starts packets
+	// with a message has begun a new one long before that.
+	searchAfter = 4 << 20
 )
 
 // MediaParser incrementally parses the bcmedia byte stream carried by msg_id=3.
@@ -43,10 +52,12 @@ type MediaParser struct {
 	// message begins with a packet or, for a camera that packs packets,
 	// holds the start of a video frame.
 	lost bool
+	// skipped counts the bytes dropped since the parser got lost.
+	skipped int
 	// aligned is set while buf begins where a message began. A packet found
 	// anywhere else shows that this camera packs packets back to back.
-	aligned bool
-	packed  bool
+	aligned   bool
+	midStarts int
 }
 
 // Append adds bytes to the parser and returns every complete media packet found.
@@ -87,7 +98,8 @@ func (p *MediaParser) AppendMessage(data []byte, startsPacket bool) ([]MediaPack
 			// for the others: the filler they leave behind a packet is
 			// old buffer content, which may hold the header of an old
 			// frame.
-			if !p.packed {
+			if p.midStarts < packedAfter && p.skipped < searchAfter {
+				p.skipped += len(data)
 				return nil, nil
 			}
 			start := findVideoFrame(data)
@@ -131,8 +143,8 @@ func (p *MediaParser) AppendMessage(data []byte, startsPacket bool) ([]MediaPack
 			return out, dropErr
 		}
 
-		if !p.aligned {
-			p.packed = true
+		if !p.aligned && p.midStarts < packedAfter {
+			p.midStarts++
 		}
 		p.buf = p.buf[consumed:]
 		p.aligned = false
@@ -156,6 +168,7 @@ func (p *MediaParser) reset() {
 	p.buf = nil
 	p.after, p.pad = false, 0
 	p.lost = false
+	p.skipped = 0
 }
 
 // skipPadding steps over the padding between two packed packets: either the

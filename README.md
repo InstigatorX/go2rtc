@@ -194,6 +194,7 @@ A summary table of all modules and features can be found [here](internal/README.
 - [`kasa`](internal/kasa/README.md) - [TP-Link Kasa](https://www.kasasmart.com/) cameras.
 - [`multitrans`](internal/multitrans/README.md) - Two-way audio for Chinese version of [TP-Link](https://www.tp-link.com.cn/) cameras.
 - [`nest`](internal/nest/README.md) - [Google Nest](https://developers.google.com/nest/device-access/supported-devices) cameras through user-unfriendly and paid APIs.
+- [`reolink`](internal/reolink/README.md) - Reolink cameras using native Baichuan protocol with two-way audio support.
 - [`ring`](internal/ring/README.md) - Ring cameras with two-way audio support.
 - [`roborock`](internal/roborock/README.md) - [Roborock](https://roborock.com/) vacuums with cameras with two-way audio support. 
 - [`tapo`](internal/tapo/README.md) - [TP-Link Tapo](https://www.tapo.com/) cameras with two-way audio support.
@@ -279,6 +280,7 @@ Supported for:
 [`multitrans`](internal/multitrans/README.md), 
 [`ring`](internal/ring/README.md), 
 [`roborock`](internal/roborock/README.md), 
+[`reolink`](internal/reolink/README.md), 
 [`rtsp`](internal/rtsp/README.md#two-way-audio), 
 [`tapo`](internal/tapo/README.md), 
 [`tuya`](internal/tuya/README.md), 
@@ -496,6 +498,7 @@ PS. Additionally, WebRTC will try to use the 8555 UDP port to transmit encrypted
 
 - [Home Assistant](https://www.home-assistant.io/) [2024.11+](https://www.home-assistant.io/integrations/go2rtc/) - top open-source smart home project
 - [Frigate](https://frigate.video/) [0.12+](https://docs.frigate.video/guides/configuring_go2rtc/) - open-source NVR built around real-time AI object detection
+- [camera.ui](https://www.cameraui.com/) - The modern, local-first platform for professional video surveillance.
 - [Advanced Camera Card](https://github.com/dermotduffy/advanced-camera-card) - custom card for Home Assistant
 - [OpenIPC](https://github.com/OpenIPC/firmware/tree/master/general/package/go2rtc) - alternative IP camera firmware from an open community
 - [wz_mini_hacks](https://github.com/gtxaspec/wz_mini_hacks) - custom firmware for Wyze cameras

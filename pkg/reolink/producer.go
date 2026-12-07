@@ -24,12 +24,10 @@ const (
 	// cameras (e.g. Trackmix) have 2-4s keyframe intervals, and any packet drop
 	// or missing VPS/SPS can require waiting for a second keyframe.
 	probeTimeout = 10 * time.Second
-	// probeAudioGrace is how long Probe keeps waiting for audio once it has
-	// the video codec. A camera with audio sends a frame every 64 ms, so one
-	// that is still silent after this has its microphone off or has none.
-	// A source that has sent audio before gets probeAudioGraceKnown, because
-	// consumers that are already connected lose the track for good if a
-	// reconnect comes up without it.
+	// probeAudioGraceKnown is how long Probe waits for audio from a source
+	// that has sent audio before, in place of probeAudioGrace: consumers
+	// that are already connected lose the track for good if a reconnect
+	// comes up without it.
 	probeAudioGraceKnown = 4 * time.Second
 	// probeBufferLimit and probeBufferFrames bound what Probe keeps for Start.
 	probeBufferLimit  = 32 << 20
@@ -42,8 +40,10 @@ const (
 	startBurstAudio  = 96
 )
 
-// probeAudioGrace is described above. A variable only so that tests can take
-// it out of the picture.
+// probeAudioGrace is how long Probe keeps waiting for audio once it has the
+// video codec. A camera with audio sends a frame every 64 ms, so one that is
+// still silent after this has its microphone off or has none. A variable only
+// so that tests can take it out of the picture.
 var probeAudioGrace = time.Second
 
 func (c *Client) Probe() error {

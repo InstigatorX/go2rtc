@@ -862,7 +862,8 @@ func TestReplaySetsWallClockToTheVideoTimeline(t *testing.T) {
 		if name == "clock jump" && video > time.Second {
 			t.Fatalf("video timeline = %s, the jump was handed on", video)
 		}
-		if wall := time.Since(c.baseTime); wall < video || wall > video+300*time.Millisecond {
+		// the two are rounded differently, to microseconds and to ticks
+		if wall := time.Since(c.baseTime); wall < video-time.Millisecond || wall > video+300*time.Millisecond {
 			t.Errorf("%s: the wall clock stands at %s, the video at %s", name, wall.Round(10*time.Millisecond), video)
 		}
 	}

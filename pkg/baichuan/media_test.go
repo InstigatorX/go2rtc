@@ -419,9 +419,12 @@ func TestMediaParserIgnoresFrameHeaderInFiller(t *testing.T) {
 	big := testVideoPacket(true, make([]byte, 8), bytes.Repeat([]byte{0x65}, 300))
 	next := testVideoPacket(false, nil, []byte{0, 0, 0, 1, 0x41, 1, 2, 3})
 
+	// more packets than it takes to judge a camera, each in its own message
 	var parser MediaParser
-	if packets, err := parser.AppendMessage(append(append([]byte(nil), next...), filler...), true); err != nil || len(packets) != 1 {
-		t.Fatalf("packet with filler = (%d packets, %v), want (1, nil)", len(packets), err)
+	for i := 0; i < 2*packedAfter; i++ {
+		if packets, err := parser.AppendMessage(append(append([]byte(nil), next...), filler...), true); err != nil || len(packets) != 1 {
+			t.Fatalf("packet with filler = (%d packets, %v), want (1, nil)", len(packets), err)
+		}
 	}
 
 	// the start of the big frame is lost; its last message ends in filler
@@ -477,5 +480,26 @@ func TestMediaParserSinglePackedMessageIsNotEnough(t *testing.T) {
 	tail := append(bytes.Repeat([]byte{0xAA}, 64), stale...)
 	if packets, err := parser.AppendMessage(tail, false); err != nil || len(packets) != 0 {
 		t.Fatalf("message with a frame header in its filler = (%d packets, %v), want (0, nil)", len(packets), err)
+	}
+}
+
+// What was dropped after one loss does not count towards the next.
+func TestMediaParserCountsDroppedBytesPerLoss(t *testing.T) {
+	frame := padTo8(testVideoPacket(false, nil, bytes.Repeat([]byte{0x41}, 1000)), 0)
+	inside := append(append([]byte(nil), frame[500:]...), frame[:500]...)
+
+	var parser MediaParser
+	for loss := 0; loss < 3; loss++ {
+		parser.Gap()
+		// well over half of what it takes to start searching
+		for fed := 0; fed < searchAfter*3/4; fed += len(inside) {
+			if packets, _ := parser.AppendMessage(inside, false); len(packets) != 0 {
+				t.Fatalf("loss %d: searched inside messages after %d bytes", loss, fed)
+			}
+		}
+		// a message that begins with a packet ends the loss
+		if packets, err := parser.AppendMessage(frame, false); err != nil || len(packets) != 1 {
+			t.Fatalf("loss %d: packet at a message start = (%d packets, %v), want (1, nil)", loss, len(packets), err)
+		}
 	}
 }
